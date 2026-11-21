@@ -101,8 +101,9 @@ TREELINE_RATIO= 5.0    # perimeter² / (4π × area) ≥ this → candidate tree
 # (RCKH, 2026-10-18: 20-30 m bands as rings of trees). Shrubs are narrower.
 TREELINE_MAX_WIDTH_M = 12.0  # max inscribed width — wider cores stay filled forest
 SHRUB_TREELINE_MAX_WIDTH_M = 6.0
-# Shrub planting rule: 2 = shrubs take the tree density rules (2026-11-15).
-SHRUB_RULE_VERSION = 2
+# Shrub planting rule: 2 = shrubs took the tree density rules (2026-11-15);
+# 3 = back to full-forest density on the close shrub grid (2026-11-22).
+SHRUB_RULE_VERSION = 3
 TREELINE_MIN_ASPECT  = 3.0   # min length/width — compact patches stay filled forest
 MAX_RING_PTS  = 8000   # hard vertex cap per DSF winding
 MAX_POLYGON_WINDINGS = 255   # DSFTool: "too many intervals in polygon" above this
@@ -2725,8 +2726,8 @@ def _process_dds_mask(mask, veg_cls, img_w, img_h,
             kept_holes = [(hr, hc) for hr, _a, h_m2, _c, hc in hole_cands if h_m2 >= hole_min_m2]
         hole_rings = [hr for hr, _hc in kept_holes]
         if shrubs and forest_heights is not None:
-            # Shrubs follow the tree rules: X-Plane's own forest where it fits
-            # under the cap, else its cap copy; density as for trees (below).
+            # Shrubs on a close grid, cut to the cap; their polygon is as
+            # dense as the density setting makes a full forest (below).
             fpath = forest_heights.shrub_path_for(fpath, height_cap) or fpath
             if height_cap is not None and not fpath.startswith(FOREST_HEIGHTS.VIRTUAL_PREFIX) \
                     and not TREE_SIZES.fits_under(fpath, height_cap):
@@ -2784,13 +2785,16 @@ def _process_dds_mask(mask, veg_cls, img_w, img_h,
                 fixed.append(hr)
             ring = HoledRing(ring, fixed)
         if shrubs:
-            # Shrubs take the density trees get (the woodland / settlement
-            # thinning and the texture density included); until 2026-11-15
-            # they were planted at the full-forest density on a 3 m grid.
+            # Shrubs keep none of the woodland / settlement thinning: the
+            # density setting, or on auto the full-forest density for the fill.
+            full = (texture_density if texture_density is not None
+                    else int(round(density_override * 255)) if density_override is not None
+                    else _BASE_DENSITY['tree'][_density_level(frac)])
             line = dsf_den - dsf_den % LINE_MODE
             if line and prepared_fill is not None and (
                     _core_width_m(prepared_fill['fill'], m_per_px) > SHRUB_TREELINE_MAX_WIDTH_M):
-                dsf_den -= line   # too wide for one row of shrubs a side: fill it
+                line = 0   # too wide for one row of shrubs a side: fill it
+            dsf_den = line + full
         edge_path, bands, core = None, [], None
         if (forest_edges is not None and forest_extent is not None and edge_width is not None
                 and veg_cls == SEGFORMER.CLASS_TREE and shape == 'area' and not shrubs

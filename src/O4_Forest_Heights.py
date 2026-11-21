@@ -11,10 +11,10 @@ and seasons and only make trees shorter:
     height was measured on the ortho (hedges, young stands, gardens);
   * height caps ``c<level>``: every tree taller than one of CAP_LEVELS_M
     scaled down to it, for approach paths (O4_Approach_Heights);
-  * shrubs ``s<level>`` (tiles built before shrubs followed the tree rules,
-    2026-11-15): X-Plane's shrubs cut down to the cap level like a ``c``
-    copy (``s0``: none), on their own grid. New builds plant uncut shrubs
-    from X-Plane's own forest and cut ones from its ``c`` copy;
+  * shrubs ``s<level>``: X-Plane's shrubs planted on a SHRUB_SPACING_M grid
+    (its shrublands use 10 m for 2-6 m shrubs, which reads as a few bushes
+    on grass), cut down to the cap level where one applies (``s0``: none),
+    the grid closing up with them down to SHRUB_MIN_SPACING_M;
   * evergreen ``ev`` (and ``<kind><height>-ev`` for the copies above): the
     summer file alone, without its SEASONAL autumn texture, exported for
     every season. X-Plane runs its seasons by the calendar of the hemisphere,
@@ -79,7 +79,8 @@ SIGNATURE = "forest-heights-v5"
 # in the pack (a SIGNATURE change remakes all of them, ~20 GB of copies on a
 # well-used install). Kinds not listed are revision 1.
 #   s 2 (2026-11-15): shrubs keep X-Plane's own grid, like the tree copies.
-KIND_REVISIONS = {"s": 2}
+#   s 3 (2026-11-22): back to the close SHRUB_SPACING_M grid (user: denser shrubs).
+KIND_REVISIONS = {"s": 3}
 
 
 def version_text():
@@ -88,6 +89,13 @@ def version_text():
 
 # Densest planting grid of a copy, metres: X-Plane's own small shrubs.
 MIN_SPACING_M = 4.0
+# Shrub copies' grid, metres. X-Plane's shrub crowns are 3-4 m across, so at
+# 4 m they stood apart (RCKH, 2026-10-19: "shrubs sparse"); at 3 m they close
+# into cover. Shrubs cut down under an approach cap have smaller crowns, so
+# the grid shrinks with them (by the shrubs' mean cut), to SHRUB_MIN_SPACING_M.
+# (2026-11-15 to 2026-11-22 shrubs followed the tree rules instead; restored.)
+SHRUB_SPACING_M = 3.0
+SHRUB_MIN_SPACING_M = 1.5
 # Edge thicket copies ``m<top>`` ("mantle", the shrub and young-tree belt a
 # real forest edge has): planted only in a band along a forest's open edges
 # (O4_Vegetation_Overlay), under the forest's own trees, so the bare trunks
@@ -376,16 +384,12 @@ def cap_trees(text, cap_m, mesh_suffix=""):
 
 
 def shrub_trees(text, cap_m=None, mesh_suffix=""):
-    """Shrub copy (kind ``s``, kept for tiles that plant them): the tree copies' rule,
-    so shrubs taller than ``cap_m`` are cut down to it and the grid closes up by
-    their mean cut, never under MIN_SPACING_M; X-Plane's own grid otherwise.
-
-    Until 2026-11-15 shrubs were planted on a 3 m grid where X-Plane spaces its
-    shrubs 4-6 m (10 m in the hot bands): up to 11x as many plants.
-    """
-    if cap_m:
-        return cap_trees(text, cap_m, mesh_suffix)
-    return scale_trees(text, lambda _layer, _lo, _hi: 1.0, mesh_suffix)
+    """Shrub copy: planted on a SHRUB_SPACING_M grid, shrubs taller than ``cap_m`` cut down to
+    it and the grid closed up by their mean cut (to SHRUB_MIN_SPACING_M)."""
+    factor_for = ((lambda _layer, _lo, hi: min(1.0, cap_m / hi) if hi > 0 else 1.0) if cap_m
+                  else (lambda _layer, _lo, _hi: 1.0))
+    return scale_trees(text, factor_for, mesh_suffix, spacing_m=SHRUB_SPACING_M,
+                       spacing_min_m=SHRUB_MIN_SPACING_M)
 
 
 def _mantle_layout(text):
@@ -906,16 +910,13 @@ class ForestHeights:
         return cap_virtual_path(g8_path, level)
 
     def shrub_path_for(self, shrub_path, cap_m=None):
-        """The shrubs of ``shrub_path`` (an X-Plane shrub forest) under ``cap_m``, or None
-        when X-Plane has no such forest or no shrub fits: the forest itself where its
-        tallest shrub fits under the cap, else its cap copy, as for trees (path_for)."""
+        """The shrub copy of ``shrub_path`` (an X-Plane shrub forest) under ``cap_m``, or None
+        when X-Plane has no such forest."""
         stats = self.stats(shrub_path)
         if not stats:
             return None
-        if cap_m is None or stats.max <= cap_m + 1e-6:
-            return shrub_path
-        level = cap_level(cap_m)
-        return cap_virtual_path(shrub_path, level) if level else None
+        level = cap_level(cap_m) if cap_m is not None and stats.max > cap_m + 1e-6 else 0.0
+        return band_virtual_path(shrub_path, level, "s")
 
     def mantle_path_for(self, path, cap_m=None):
         """The edge thicket copy (MANTLE_KIND) for a forest polygon planted with ``path``
