@@ -2222,7 +2222,8 @@ SEG_FIRST_CLAIM_FRAC = 0.5
 # Farmland sorting (O4_Agri_Structures, O4_BLD_AGRI): by default greenhouse
 # areas are kept free of buildings; with O4_BLD_AGRI=greenhouse they become
 # greenhouse assets, and this facade is the fallback when the O4XP
-# greenhouse library is not installed.  Facade wall height.
+# greenhouse library is not installed.  Facade wall height.  With
+# O4_BLD_PROCGEN_LIBRARY=0 neither is placed: the mode is always block.
 GREENHOUSE_FACADE_PATHS = ("facades/agricultural/greenhouse_1.fac",)
 GREENHOUSE_HEIGHT_M = 4.0
 # O4_BLD_AGRI=block: a building is blocked when its centre lies on a
@@ -3800,7 +3801,12 @@ def _agri_mode():
     facade; ``greenhouse`` places greenhouse assets on them; ``drop`` leaves
     them open to other buildings.  ``off`` keeps the old behaviour
     (everything is a building).
+
+    With the ProcGen switch off it is always ``block``: every other mode puts
+    something on a greenhouse (its models, the fallback facade or buildings).
     """
+    if not _procgen_library_enabled():
+        return "block"
     raw = os.environ.get("O4_BLD_AGRI", "block").strip().lower()
     if raw in {"0", "off", "false", "no", "none"}:
         return "off"
@@ -4295,6 +4301,25 @@ def _filter_asset_pools_for_mode(asset_pools, asset_mode):
     return filtered
 
 
+def _procgen_library_enabled():
+    """Return whether the ProcGen and greenhouse libraries may be used
+    (``bld_procgen_library``)."""
+    return _env_flag("O4_BLD_PROCGEN_LIBRARY", True)
+
+
+def _is_procgen_switch_export(export):
+    """True for what ``bld_procgen_library`` switches: the ProcGen buildings
+    (``o4xp/<region>/...``) and the greenhouse library (``o4xp/agri/...``)."""
+    path = (export.virtual_path or "").replace("\\", "/").lower()
+    if path.startswith(AGRI.GREENHOUSE_LIBRARY_PREFIX):
+        return True
+    root, _, rest = path.partition("/")
+    folder = f"/{rest.partition('/')[0]}/"
+    return root == "o4xp" and (
+        folder == "/generic/" or folder in _O4XP_PATH_REGION_TOKENS
+    )
+
+
 def _enabled_extra_library_ids(policy=None):
     """Return curated optional-library ids enabled by policy."""
     policy = (policy if policy is not None else _extra_library_policy()).strip().lower()
@@ -4345,16 +4370,21 @@ def _scan_runtime_library_exports(custom_scenery_dir, *, include_sfd=False,
     )
     if not patterns:
         return []
+    exports = None
     catalog = _library_catalog_for(custom_scenery_dir)
     if catalog is not None:
         exports = catalog.runtime_exports(patterns, suffixes)
-        if exports is not None:
-            return exports
-    return ASSETINV.scan_library_exports(
-        custom_scenery_dir=custom_scenery_dir,
-        package_name_patterns=patterns,
-        suffixes=suffixes,
-    )
+    if exports is None:
+        exports = ASSETINV.scan_library_exports(
+            custom_scenery_dir=custom_scenery_dir,
+            package_name_patterns=patterns,
+            suffixes=suffixes,
+        )
+    # Not done by dropping the "o4xp" library id: its package pattern is also
+    # what gets the size-override pack scanned.
+    if not _procgen_library_enabled():
+        exports = [e for e in exports if not _is_procgen_switch_export(e)]
+    return exports
 
 
 def _scan_default_object_exports(custom_scenery_dir, asset_pools):
@@ -9839,6 +9869,8 @@ class _BuildingOverlayRun:
             asset_sources_label += " (smallest asset per class)"
         verbose_print(f"Building assets: {asset_sources_label}")
         verbose_print(f"Building asset mode: {self.building_asset_mode}")
+        if not _procgen_library_enabled():
+            verbose_print("ProcGen and greenhouse libraries: disabled")
         verbose_print(
             "Optional building libraries: "
             + _describe_optional_library_diagnostics(

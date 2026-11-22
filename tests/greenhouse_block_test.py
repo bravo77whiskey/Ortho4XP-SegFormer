@@ -89,3 +89,36 @@ def test_block_is_default_mode(monkeypatch):
     for raw, mode in (("greenhouse", "greenhouse"), ("drop", "drop"), ("0", "off")):
         monkeypatch.setenv("O4_BLD_AGRI", raw)
         assert BLD._agri_mode() == mode
+
+
+@pytest.mark.parametrize("raw", [None, "greenhouse", "drop", "off", "block"])
+def test_procgen_switch_off_always_blocks(monkeypatch, raw):
+    monkeypatch.setenv("O4_BLD_PROCGEN_LIBRARY", "0")
+    if raw is None:
+        monkeypatch.delenv("O4_BLD_AGRI", raising=False)
+    else:
+        monkeypatch.setenv("O4_BLD_AGRI", raw)
+    assert BLD._agri_mode() == "block"
+
+
+@pytest.mark.parametrize("seeds", [(), ({"points": []},)], ids=["detected", "traced"])
+def test_procgen_switch_off_places_nothing_on_greenhouses(monkeypatch, seeds):
+    monkeypatch.setenv("O4_BLD_PROCGEN_LIBRARY", "0")
+    monkeypatch.setenv("O4_BLD_AGRI", "greenhouse")
+    monkeypatch.setenv("O4_BLD_GH_FIELDS", "0")
+    tp = _pass()
+    tp.run.lat, tp.run.lon = 36, 118
+    # A third-party greenhouse facade being installed must make no difference.
+    tp.run.greenhouse_facade_path = BLD.GREENHOUSE_FACADE_PATHS[0]
+    tp.veg_map = np.zeros((200, 200), np.uint8)
+    tp.review = None
+    greenhouse = _box(40, 40, 100, 80)
+    monkeypatch.setattr(BLD.AGRI, "split_detections", lambda *a, **k: ([], [greenhouse]))
+
+    def placed(*args, **kwargs):
+        pytest.fail("placed an asset on a greenhouse")
+
+    monkeypatch.setattr(BLD, "_place_greenhouses", placed)
+    buildings, greenhouses = tp._split_farmland([greenhouse], np.zeros((1, 1, 3)), seeds)
+    assert not buildings and greenhouses == [greenhouse]
+    assert tp.greenhouse_block_mask[60, 70] and tp.placement_occ_mask[60, 70]

@@ -396,6 +396,7 @@ bld_disable_cache = False
 bld_verbose_log   = False
 bld_avoid_custom_scenery = True
 bld_asset_mode = "both"
+bld_procgen_library = True    # O4XP ProcGen + greenhouse libraries (off also blocks greenhouses)
 bld_roof_color_matching = False
 bld_approach_heights = True  # buildings under runway approaches below the approach surface
 bld_block_greenhouses = True  # greenhouse areas get no objects or facades (else greenhouse models)
@@ -1108,6 +1109,7 @@ def process_bld_tile(lat, lon, build_dir, cleanup_cache=True):
             f"stride={bld_yolo_stride!r} max_det={bld_yolo_max_det!r} "
             f"min_coverage={bld_yolo_min_coverage!r} "
             f"asset_mode={bld_asset_mode!r} "
+            f"procgen_library={bld_procgen_library!r} "
             f"roof_color_matching={bld_roof_color_matching!r} "
             f"approach_heights={bld_approach_heights!r} "
             f"block_greenhouses={bld_block_greenhouses!r} "
@@ -1120,8 +1122,10 @@ def process_bld_tile(lat, lon, build_dir, cleanup_cache=True):
     code = (
         f"import os\n"
         f"os.environ['O4_BLD_ASSET_MODE'] = {bld_asset_mode!r}\n"
+        f"os.environ['O4_BLD_PROCGEN_LIBRARY'] = {'1' if bld_procgen_library else '0'!r}\n"
         f"os.environ['O4_BLD_APPROACH_HEIGHTS'] = {'1' if bld_approach_heights else '0'!r}\n"
-        # an O4_BLD_AGRI already in the environment (experiments) wins
+        # an O4_BLD_AGRI already in the environment (experiments) wins, except
+        # over bld_procgen_library off, which the overlay always treats as block
         f"os.environ.setdefault('O4_BLD_AGRI', {'block' if bld_block_greenhouses else 'greenhouse'!r})\n"
         f"import O4_Landcover_Inference as SEG\n"
         f"SEG.segformer_patch_size = {segformer_patch_size!r}\n"

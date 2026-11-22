@@ -106,6 +106,24 @@ class CachePurgeTests(unittest.TestCase):
 
             self.assertFalse(os.path.exists(cache_dir))
 
+    def test_bld_process_passes_the_procgen_switch_to_the_subprocess(self):
+        for enabled, value in ((True, "1"), (False, "0")):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with mock.patch.object(PIPELINE, "bld_procgen_library", enabled), \
+                        mock.patch.object(PIPELINE, "_overlay_cache_dir", return_value=os.path.join(tmpdir, "cache")), \
+                        mock.patch.object(PIPELINE, "_check_tile_imagery", return_value=True), \
+                        mock.patch.object(PIPELINE, "_auto_setup", return_value=True), \
+                        mock.patch.object(PIPELINE, "_run_venv", return_value=3) as run_venv, \
+                        mock.patch.object(PIPELINE, "_dsftool_path", return_value=None), \
+                        mock.patch.object(PIPELINE, "_scenery_paths", return_value=("", "", "")):
+                    with self.assertRaisesRegex(RuntimeError, "exit 3"):
+                        PIPELINE.process_bld_tile(12, 34, tmpdir)
+                code = run_venv.call_args.args[0]
+                compile(code, "<bld subprocess>", "exec")
+                self.assertIn(
+                    f"os.environ['O4_BLD_PROCGEN_LIBRARY'] = '{value}'", code
+                )
+
     def test_side_by_side_bld_cleanup_leaves_the_running_veg_grass_files(self):
         # Building overlay done while the vegetation overlay still runs: its
         # cache purge used to delete the grass class maps, and the tile got no grass.

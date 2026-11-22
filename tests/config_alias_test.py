@@ -155,6 +155,13 @@ class ConfigAliasTests(unittest.TestCase):
         )
         self.assertTrue(CFG.Tile(12, 34, "").bld_block_greenhouses)
 
+    def test_procgen_library_is_enabled_by_default(self):
+        self.assertTrue(CFG.cfg_tile_vars["bld_procgen_library"]["default"])
+        self.assertTrue(
+            CFG.cfg_global_tile_vars["global_bld_procgen_library"]["default"]
+        )
+        self.assertTrue(CFG.Tile(12, 34, "").bld_procgen_library)
+
 
 if __name__ == "__main__":
     unittest.main()

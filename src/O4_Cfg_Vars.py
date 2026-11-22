@@ -948,6 +948,17 @@ cfg_tile_vars = {
         "short_name": "bld_assets",
         "hint": "Which building placement assets to use: object models, scalable facades, or object-first placement with facade fallback.",
     },
+    "bld_procgen_library": {
+        "type": bool,
+        "default": True,
+        "short_name": "bld_procgen",
+        "hint": "Use the O4XP ProcGen and greenhouse libraries. Off: buildings "
+                "come only from the other libraries, X-Plane's own assets and "
+                "facades, and greenhouses get no object or facade, whatever "
+                "bld_block_greenhouses says. Applies when a tile's building "
+                "overlay is next built. Keep both libraries installed while any "
+                "tile built with them is still in use.",
+    },
     "bld_roof_color_matching": {
         "type": bool,
         "default": False,
@@ -974,7 +985,7 @@ cfg_tile_vars = {
                 "either, so the ortho shows through. A building is skipped when "
                 "its centre or more than 15 % of it lies on a greenhouse. Off: "
                 "greenhouse models from the O4XP greenhouse library are placed "
-                "instead.",
+                "instead. Always on while bld_procgen_library is off.",
     },
     "bld_yolo_enabled": {
         "type": bool,
@@ -1279,6 +1290,7 @@ list_bld_vars = [
     "bld_verbose_log",
     "bld_avoid_custom_scenery",
     "bld_asset_mode",
+    "bld_procgen_library",
     "bld_roof_color_matching",
     "bld_approach_heights",
     "bld_block_greenhouses",
@@ -1382,7 +1394,8 @@ settings_sections = (
     )),
     ("Building overlay", (
         ("Placement", ("bld_spacing_m", "bld_close_m", "bld_open_m", "bld_min_footprint_m2",
-                       "bld_grid_n", "bld_asset_mode", "bld_roof_color_matching",
+                       "bld_grid_n", "bld_asset_mode", "bld_procgen_library",
+                       "bld_roof_color_matching",
                        "bld_avoid_custom_scenery", "bld_approach_heights",
                        "bld_block_greenhouses")),
         ("YOLO detector", ("bld_yolo_enabled", "bld_yolo_checkpoint", "bld_yolo_conf",

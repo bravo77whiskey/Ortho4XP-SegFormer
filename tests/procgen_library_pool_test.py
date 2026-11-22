@@ -10,6 +10,9 @@ regions and context flags.
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PROCGEN = ROOT / "scripts" / "asset_pipeline" / "procgen"
@@ -162,3 +165,55 @@ def test_pool_region_routing_excludes_other_regions(tmp_path):
     assert not any("/europe/" in path for path in paths)
     assert any("/north_america/" in path for path in paths)
     assert any("/generic/" in path for path in paths)
+
+
+def test_disabled_procgen_leaves_the_pool_empty(tmp_path, monkeypatch):
+    _build_package(tmp_path)
+    monkeypatch.setenv("O4_BLD_PROCGEN_LIBRARY", "0")
+    pools = overlay._build_optional_library_asset_pools(
+        custom_scenery_dir=str(tmp_path),
+        enabled_library_ids=("o4xp",),
+        cache_dir=str(tmp_path / "cache"),
+        asset_region="europe",
+    )
+    assert not _pool_assets(pools)
+
+
+@pytest.mark.parametrize("from_catalog", [False, True])
+def test_disabled_procgen_drops_greenhouses_and_keeps_the_other_packs(tmp_path, monkeypatch, from_catalog):
+    # The eight region folders of the installed library, then what must survive.
+    procgen = {
+        f"o4xp/{region}/residential/house_8x9x2.obj"
+        for region in (
+            "africa", "asia", "australia_oceania", "europe", "generic",
+            "mediterranean", "north_america", "south_america",
+        )
+    }
+    greenhouses = {"o4xp/agri/tunnels_8x10.obj", "o4xp/agri/solar_60.obj"}
+    others = {
+        "o4xp/forests/shrub2/oak.obj",
+        "o4xp/decals/detail.obj",
+        "simheaven/houses/house_04x06x1.obj",
+    }
+    exports = [
+        SimpleNamespace(virtual_path=path, package_name="O4XP")
+        for path in sorted(procgen | greenhouses | others)
+    ]
+    catalog = SimpleNamespace(runtime_exports=lambda *_: exports)
+    monkeypatch.setattr(
+        overlay, "_library_catalog_for", lambda _: catalog if from_catalog else None
+    )
+    monkeypatch.setattr(overlay.ASSETINV, "scan_library_exports", lambda **_: exports)
+
+    def scanned():
+        return {
+            export.virtual_path
+            for export in overlay._scan_runtime_library_exports(
+                str(tmp_path), extra_library_ids=("o4xp",)
+            )
+        }
+
+    monkeypatch.delenv("O4_BLD_PROCGEN_LIBRARY", raising=False)
+    assert scanned() == procgen | greenhouses | others
+    monkeypatch.setenv("O4_BLD_PROCGEN_LIBRARY", "0")
+    assert scanned() == others

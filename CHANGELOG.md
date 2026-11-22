@@ -161,3 +161,6 @@ are no longer read.
   `docs/environment_variables.md`, this changelog.
 - `pyproject.toml` with pytest and ruff settings.
 - `.env` and log files are ignored by git.
+- `bld_procgen_library` (default on): turn off to build the building overlay
+  without the O4XP ProcGen and greenhouse libraries. Greenhouses then get no
+  object or facade, whatever `bld_block_greenhouses` says.

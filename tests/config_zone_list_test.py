@@ -206,6 +206,26 @@ class ConfigZoneListTests(unittest.TestCase):
         finally:
             CFG.global_cfg_file = original_global_cfg
 
+    def test_procgen_switch_inherits_global_until_the_tile_sets_it(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            global_cfg = Path(tmpdir) / "Ortho4XP.cfg"
+            global_cfg.write_text("bld_procgen_library=False\n", encoding="utf-8")
+            original_global_cfg = CFG.global_cfg_file
+            CFG.global_cfg_file = str(global_cfg)
+            try:
+                tile = CFG.Tile(36, 117, "")
+                tile.build_dir = tmpdir
+                cfg_path = Path(tmpdir) / "Ortho4XP_+36+117.cfg"
+                cfg_path.write_text("bld_grid_n=16\n", encoding="utf-8")
+                self.assertEqual(tile.read_from_config(), 1)
+                self.assertIs(tile.bld_procgen_library, False)
+
+                cfg_path.write_text("bld_procgen_library=True\n", encoding="utf-8")
+                self.assertEqual(tile.read_from_config(), 1)
+                self.assertIs(tile.bld_procgen_library, True)
+            finally:
+                CFG.global_cfg_file = original_global_cfg
+
 
 if __name__ == "__main__":
     unittest.main()

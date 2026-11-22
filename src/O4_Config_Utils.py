@@ -425,6 +425,7 @@ _LABEL_WORDS = {
     "excl": "exclusion", "res": "resolution", "conf": "confidence", "h": "height",
     "tris": "triangles", "det": "detections", "simheaven": "simHeaven",
     "zl": "ZL", "dem": "DEM", "dsf": "DSF", "yolo": "YOLO", "osm": "OSM", "iou": "IoU",
+    "procgen": "ProcGen",
     "lod": "LOD", "xp": "X-Plane", "tms": "TMS", "http": "HTTP", "pbf": "PBF",
     "ovl": "overlay", "dds": "DDS", "icaos": "ICAO codes", "pol": "polygons", "net": "networks",
 }
