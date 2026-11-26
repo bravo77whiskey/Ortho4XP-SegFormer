@@ -349,7 +349,9 @@ class FullTileTest(unittest.TestCase):
             Image.fromarray(img).save(os.path.join(tmp, "t.png"))
             np.save(os.path.join(tmp, "t_cls.npy"), np.full((n, n), 2, np.uint8))
             # A coarse tolerance, so the plain simplification does cut across.
-            settings = GRASS.GrassSettings(full_tile=True, simplify_m=10.0)
+            class Coarse(GRASS.GrassSettings):
+                simplify_m = 10.0
+            settings = Coarse(full_tile=True)
             GRASS._worker_init(dict(lat=lat, lon=lon, settings=settings,
                                     airports=[], pavement=[(ring, [])], roads_raw=[], spill_dir=tmp))
             r = GRASS._pass1(("t", os.path.join(tmp, "t.png"), bbox, (), os.path.join(tmp, "t_cls.npy")))
@@ -402,7 +404,7 @@ class PipelineWiringTest(unittest.TestCase):
 
     def test_grass_settings_reach_the_overlay(self):
         code = self._code(True)
-        self.assertIn("GrassSettings(airport_buffer_m=750.0, full_tile=False)", code)
+        self.assertIn("GrassSettings(airport_buffer_m=750.0, full_tile=False, colour_detail_m=8.0)", code)
         self.assertIn("grass_settings   = _grass", code)
         self.assertRegex(code, r"grass_out_dsf    = '[^']*yOrtho4XP_Grass_Overlays[^']*\+10\+020\.dsf'")
 

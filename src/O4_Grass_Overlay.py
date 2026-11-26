@@ -22,8 +22,8 @@ Where grass grows, per pixel:
     one a circle to its furthest pavement point, grown by a buffer -- or
     anywhere in the tile with full_tile set.
 
-Colour: one k-means palette per tile over a 4 m grid of the ortho's Lab,
-smoothed over grass only; each palette colour is its own .for with its own
+Colour: one k-means palette per tile over a grid of the ortho's Lab (4 m at
+the default colour detail of 8 m), smoothed over grass only; each palette colour is its own .for with its own
 small texture (a shared atlas bled neighbouring colours into the blades at
 coarse mips).  Geometry: 24-blade tufts to 110 m, 10 wider blades to 220 m,
 then an empty mesh to 230 m, so the draw-distance edge is a mesh-to-mesh fade;
@@ -64,21 +64,53 @@ ROAD_HALF_WIDTH_M = {
 }
 
 
+DEFAULT_COLOUR_DETAIL_M = 8.0
+
+
 @dataclass
 class GrassSettings:
+    """colour_detail_m sets how small a patch of differently coloured grass
+    keeps its own colour; the colour grid, colour smoothing, majority clean-up
+    window, smallest colour piece and outline tolerance all scale with it.
+    At the default 8 m they are 4 m / 8 m / 9 m / 50 m2 / 3 m.  Below 2.4 m
+    the mask resolution follows too (down to the texture's own pixels)."""
     airport_buffer_m: float = 500.0     # zone = boundary (or reach circle) grown by this
     full_tile: bool = False             # grass anywhere in the tile, not only in airport zones
-    sigma_m: float = 8.0                # colour smoothing over grass
-    win_m: float = 9.0                  # colour clean-up (majority) window
+    colour_detail_m: float = DEFAULT_COLOUR_DETAIL_M
     min_m2: float = 50.0                # smallest grass patch
-    simplify_m: float = 3.0             # outline tolerance
-    fine_m: float = 1.2                 # mask resolution (finer textures are downsampled)
-    coarse_m: float = 4.0               # colour grid
     k: int = 64                         # palette size
     green_chroma: float = 10.0
     sparse_density: float = 0.25        # DSF density of sparse (steppe) grass
     pave_buffer_m: float = 2.0
     workers: int = 0                    # 0 = max(2, min(8, cores - 4))
+
+    @property
+    def _scale(self):
+        return max(0.05, float(self.colour_detail_m)) / DEFAULT_COLOUR_DETAIL_M
+
+    @property
+    def coarse_m(self):                 # colour grid
+        return 4.0 * self._scale
+
+    @property
+    def sigma_m(self):                  # colour smoothing over grass
+        return 8.0 * self._scale
+
+    @property
+    def win_m(self):                    # colour clean-up (majority) window
+        return 9.0 * self._scale
+
+    @property
+    def piece_m2(self):                 # smallest piece of one colour (and hole in it)
+        return min(self.min_m2, 50.0 * self._scale ** 2)
+
+    @property
+    def simplify_m(self):               # outline tolerance
+        return min(3.0, 3.0 * self._scale)
+
+    @property
+    def fine_m(self):                   # mask resolution (finer textures are downsampled)
+        return min(1.2, self.coarse_m)
 
 
 @dataclass
@@ -215,6 +247,38 @@ def assign(px, centres, chunk=400000):
     out = np.empty(len(px), np.int32)
     for i in range(0, len(px), chunk):
         out[i:i + chunk] = np.argmin(cc[None, :] - 2.0 * (px[i:i + chunk] @ c.T), axis=1)
+    return out
+
+
+def drop_small(mask, min_px):
+    """mask without its 8-connected pieces under min_px pixels."""
+    n, cc, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    keep = stats[:, cv2.CC_STAT_AREA] >= min_px
+    keep[0] = False
+    return keep[cc]
+
+
+def absorb_small(labels, mask, min_cells):
+    """Pieces of one colour under min_cells take the colour of the nearest
+    larger piece, so they stay grass instead of becoming holes."""
+    small = np.zeros(labels.shape, bool)
+    for k in np.unique(labels[mask]).tolist():
+        _, cc, stats, _ = cv2.connectedComponentsWithStats((labels == k).astype(np.uint8), connectivity=8)
+        tiny = stats[:, cv2.CC_STAT_AREA] < min_cells
+        tiny[0] = False
+        if tiny.any():
+            small |= tiny[cc]
+    small &= mask
+    if not small.any():
+        return labels
+    known = mask & ~small
+    if not known.any():
+        return labels
+    # Nearest known cell: its index in raster order is the pixel label - 1.
+    _, near = cv2.distanceTransformWithLabels((~known).astype(np.uint8), cv2.DIST_L2, 5,
+                                              labelType=cv2.DIST_LABEL_PIXEL)
+    out = labels.copy()
+    out[small] = labels[known][near[small] - 1]
     return out
 
 
@@ -508,6 +572,10 @@ def _pass1(src):
                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))).astype(bool)
     grass &= ~hard
     sel = grass & inside & owned & np.repeat(np.repeat(zone_c, c, 0), c, 1)[:h, :w]
+    if s.piece_m2 < s.min_m2:
+        # Colour pieces may now be smaller than a grass patch: drop the small
+        # patches here (the per-colour test in pass 2 did it before).
+        sel = drop_small(sel, s.min_m2 / (mpp * mpp))
     sparse &= sel
     if not sel.any():
         return {"skip": None}
@@ -568,12 +636,14 @@ def _pass2(job):
     win = int(round(s.win_m / (t["mpp"] * c)))
     if win >= 2:
         lbl_c = mode_filter(lbl_c, sel_c, win | 1)
+    # A piece needs about 2 x 2 pixels to outline at all.
+    min_px = max(1.0, s.piece_m2 / t["mpp"] ** 2)
+    min_cells = max(4.0 / (c * c), s.piece_m2 / (t["mpp"] * c) ** 2)
+    lbl_c = absorb_small(lbl_c, sel_c, min_cells)
     lat_s, lon_w, lat_n, lon_e = t["bbox"]
     ym_n, ym_s = merc_y(lat_n), merc_y(lat_s)
     eps = max(0.5, s.simplify_m / t["mpp"])
     eps_fine = 0.5                          # through the boundary pixels' centres: stays on grass
-    min_px = s.min_m2 / t["mpp"] ** 2
-    min_cells = s.min_m2 / (t["mpp"] * c) ** 2
     sparse_den = max(1, min(255, int(round(s.sparse_density * 255))))
     lon_scale, y_scale = (lon_e - lon_w) / w, (ym_s - ym_n) / h
     out = io.StringIO()

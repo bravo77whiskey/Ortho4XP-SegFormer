@@ -862,6 +862,17 @@ cfg_tile_vars = {
                 "but the grass DSF, the build time and the disk used while "
                 "building grow with the area covered.",
     },
+    "grass_colour_detail_m": {
+        "type": float,
+        "default": 8.0,
+        "short_name": "grass_detail",
+        "hint": "How small a patch of differently coloured grass can be and "
+                "still keep its own colour, in metres; smaller patches take "
+                "the colour around them. Lower it for finer colour detail: "
+                "the grass follows the ortho more closely, at the cost of "
+                "more grass polygons and a slower grass step. The ortho's own "
+                "pixels are the limit (about 2.4 m at ZL16, 1.2 m at ZL17).",
+    },
     "veg_disable_cache": {
         "type": bool,
         "default": False,
@@ -1263,6 +1274,7 @@ list_veg_vars = [
     "grass_enabled",
     "grass_airport_buffer_m",
     "grass_full_tile",
+    "grass_colour_detail_m",
     "veg_disable_cache",
     "veg_verbose_log",
     "segformer_patch_size",
@@ -1427,7 +1439,7 @@ settings_sections = (
                            "veg_simheaven_building_buffer_m", "veg_avoid_simheaven_forests",
                            "veg_simheaven_forest_buffer_m", "veg_exclude_lower_forests",
                            "veg_remove_embedded_trees", "veg_use_simheaven_asset_proximity")),
-        ("Grass", ("grass_enabled", "grass_airport_buffer_m", "grass_full_tile")),
+        ("Grass", ("grass_enabled", "grass_airport_buffer_m", "grass_full_tile", "grass_colour_detail_m")),
         ("SegFormer", ("segformer_patch_size", "segformer_overlap", "segformer_batch_size")),
         ("Diagnostics", ("veg_disable_cache", "veg_verbose_log")),
     )),
