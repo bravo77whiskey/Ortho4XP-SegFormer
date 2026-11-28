@@ -59,6 +59,53 @@ class ConfigZoneListTests(unittest.TestCase):
                 self.assertEqual(ast.literal_eval(values["zone_list"]), [enclosing])
                 self.assertNotIn("airport_zone_list", values)
 
+    def test_saved_zones_put_the_finest_zone_first(self):
+        # VVDN (+16+108): the neighbour tile's ZL18/17 rings were loaded first,
+        # so the in-memory list held them ahead of the ZL19 runway zone.
+        ring17 = [[15.9, 108.1, 16.2, 108.1, 16.2, 108.4, 15.9, 108.4, 15.9, 108.1], 17, "Arc"]
+        ring18 = [[15.95, 108.15, 16.1, 108.15, 16.1, 108.25, 15.95, 108.25, 15.95, 108.15], 18, "Arc"]
+        runway19 = [[16.01, 108.18, 16.07, 108.18, 16.07, 108.22, 16.01, 108.22, 16.01, 108.18], 19, "Arc"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tile = CFG.Tile(16, 108, "")
+            tile.build_dir = tmpdir
+            tile.zone_list = [ring18, ring17, runway19]
+            self.assertEqual(tile.write_to_config(), 1)
+            cfg = Path(tmpdir) / "Ortho4XP_+16+108.cfg"
+            values = dict(line.split("=", 1) for line in cfg.read_text().splitlines())
+            self.assertEqual(ast.literal_eval(values["zone_list"]), [runway19, ring18, ring17])
+
+    def test_finest_first_keeps_the_order_of_zones_at_one_zoomlevel(self):
+        import O4_Airport_Zones as AZONE
+        a, b, c = [[0], 17, "BI"], [[1], 19, "GO2"], [[2], 17, "Arc"]
+        d = [[3], 19, "BI"]
+        self.assertEqual(AZONE.finest_first([a, b, c, d]), [b, d, a, c])
+
+    def test_gui_load_puts_a_tiles_finer_zone_ahead_of_a_neighbours_ring(self):
+        import O4_File_Names as FNAMES
+        import O4_GUI_Utils as GUI
+
+        def value(initial):
+            var = mock.Mock()
+            var.get.return_value = str(initial)
+            var.set.side_effect = lambda new: setattr(var.get, "return_value", str(new))
+            return var
+
+        neighbour_ring = [[15.9, 108.1, 16.2, 108.1, 16.2, 108.4, 15.9, 108.4, 15.9, 108.1], 18, "Arc"]
+        runway19 = [[16.01, 108.18, 16.07, 108.18, 16.07, 108.22, 16.01, 108.22, 16.01, 108.18], 19, "Arc"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = tmpdir + "/"
+            build_dir = Path(FNAMES.build_dir(16, 108, base))
+            build_dir.mkdir(parents=True)
+            cfg = build_dir / "Ortho4XP_+16+108.cfg"
+            cfg.write_text(f"zone_list={[runway19, neighbour_ring]}\n")
+            parent = mock.Mock()
+            parent.custom_build_dir_entry = value(base)
+            snapshot = {key: getattr(CFG, key) for key in CFG.list_tile_vars}
+            with mock.patch.multiple(CFG, **snapshot), \
+                    mock.patch.object(CFG, "zone_list", [neighbour_ring]):
+                GUI.Ortho4XP_GUI.load_tile_cfg(parent, 16, 108)
+                self.assertEqual(CFG.zone_list, [runway19, neighbour_ring])
+
     def test_legacy_airport_zones_migrate_to_zone_list_in_either_key_order(self):
         drawn = [[36.2, 117.2, 36.4, 117.2, 36.4, 117.4, 36.2, 117.2], 18, "GO2"]
         airport = [[36.1, 117.1, 36.5, 117.1, 36.5, 117.5, 36.1, 117.1], 19, "BI"]

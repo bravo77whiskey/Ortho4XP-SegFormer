@@ -202,6 +202,29 @@ class CfgTextureSelectionTest(unittest.TestCase):
 
         self.assertEqual(files, present)
         self.assertIn(wanted[0], report["missing"])
+        self.assertFalse(report["notes"], "a missing texture alone is routine")
+
+    def test_zone_list_reordered_after_the_build_keeps_the_built_textures(self):
+        # +16+108 (VVDN): built with the ZL19 runway zone first, then saved
+        # with the ZL18 ring ahead of it. The config then names ZL18 textures
+        # that were never made and none of the ZL19 ones on disk.
+        fine = [[LAT + .40, LON + .40, LAT + .40, LON + .45, LAT + .46, LON + .45,
+                 LAT + .46, LON + .40, LAT + .40, LON + .40], 19, "BI"]
+        ring = [[LAT + .30, LON + .30, LAT + .30, LON + .55, LAT + .56, LON + .55,
+                 LAT + .56, LON + .30, LAT + .30, LON + .30], 18, "BI"]
+        with tempfile.TemporaryDirectory() as tmp:
+            built = _config_named_textures(_write_tile(tmp, {"zone_list": repr([fine, ring])}))
+        with tempfile.TemporaryDirectory() as tmp:
+            tex_dir = _write_tile(tmp, {"zone_list": repr([ring, fine])}, built)
+            files, _excluded, report = TEXSEL.select_textures(built, tex_dir, LAT, LON)
+            assignment, mesh_zl, _notes = TEXSEL.cfg_texture_assignment(tex_dir, LAT, LON)
+        filled = TEXSEL._fill_from_unnamed_textures(assignment, mesh_zl, set(built), [])
+
+        self.assertTrue(any(name.endswith("19.dds") for name in files))
+        self.assertEqual(
+            {TEXSEL.texture_name(*key) for key in filled} - set(built), set(),
+            "every mesh cell keeps a texture that is on disk")
+        self.assertTrue(any("not on disk" in note for note in report["notes"]))
 
 
 class NoConfigFallbackTest(unittest.TestCase):

@@ -417,3 +417,23 @@ def merge_zone_lists(zone_list, airport_zones):
         )
         merged.insert(index, (zone, True))
     return [zone for zone, _ in merged]
+
+
+def _zone_zl(zone):
+    try:
+        return int(zone[1])
+    except (IndexError, TypeError, ValueError):
+        return 0
+
+
+def finest_first(zone_list):
+    """The zones with the finest zoomlevel first, otherwise in their order.
+
+    The first zone wins where zones overlap, and the zone editor saves its
+    zones finest first. The in-memory zone_list gathers the zones of every
+    tile loaded, in load order, so a coarse ring loaded with a neighbour tile
+    ended up ahead of this tile's finer zone and was saved that way: VVDN's
+    ZL18 ring over its ZL19 runway zone (+16+108, 2026-11), after which the
+    overlays skipped every ZL19 texture as one the config never names.
+    """
+    return sorted(zone_list, key=lambda zone: -_zone_zl(zone))

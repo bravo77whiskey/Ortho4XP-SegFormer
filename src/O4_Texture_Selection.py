@@ -370,6 +370,66 @@ def _merge_grid_rects(grid, scale):
     )
 
 
+def _fill_from_unnamed_textures(assignment, mesh_zl, available, notes):
+    """Give cells whose config texture is missing to a texture the config doesn't name.
+
+    A config-named texture being absent is routine (cells with no mesh
+    triangles get none), but textures on disk that the config never names
+    mean the config changed after the build: +16+108's zone_list was saved
+    with VVDN's ZL18 ring ahead of its ZL19 runway zone, and every ZL19
+    texture was skipped. Such a cell goes to the finest unnamed texture that
+    covers it, the provider the config names first. Returns the assignment
+    to use.
+    """
+    named = set()
+    lower = {name.lower() for name in available}
+    for til_y_text, til_x_text, provider, zl in assignment:
+        named.add(texture_name(til_y_text, til_x_text, provider, zl).lower())
+    unnamed = {}
+    for name in available:
+        match = TEXTURE_NAME_RE.match(name)
+        if not match or name.lower() in named:
+            continue
+        zl = int(match.group(4))
+        if zl > mesh_zl:
+            continue
+        unnamed.setdefault((int(match.group(1)), int(match.group(2)), zl), []).append(
+            match.group(3))
+    if not unnamed:
+        return assignment
+    zls = sorted({zl for _, _, zl in unnamed}, reverse=True)
+    out = {}
+    moved = 0
+    used = set()
+    for key, cells in assignment.items():
+        til_y_text, til_x_text, provider, zl = key
+        if texture_name(til_y_text, til_x_text, provider, zl).lower() in lower:
+            out.setdefault(key, set()).update(cells)
+            continue
+        for cell_x, cell_y in cells:
+            new_key = key
+            for zl_on_disk in zls:
+                scale = 2 ** (mesh_zl - zl_on_disk)
+                footprint = (16 * (int(cell_y / scale) // 16),
+                             16 * (int(cell_x / scale) // 16), zl_on_disk)
+                providers = unnamed.get(footprint)
+                if providers:
+                    chosen = provider if provider in providers else sorted(providers)[0]
+                    new_key = footprint[:2] + (chosen, zl_on_disk)
+                    break
+            if new_key != key:
+                moved += 1
+                used.add(new_key)
+            out.setdefault(new_key, set()).add((cell_x, cell_y))
+    if moved:
+        notes.append(
+            f"{moved} mesh cell(s) name a texture that is not on disk; they use "
+            f"{len(used)} texture(s) on disk the tile config doesn't name instead "
+            "(was the config's zone_list changed after the tile was built?)"
+        )
+    return out
+
+
 def cfg_texture_selection(tex_dir, lat, lon, available, cfg_path=None):
     """Select textures and per-texture excluded regions from the tile config.
 
@@ -385,6 +445,7 @@ def cfg_texture_selection(tex_dir, lat, lon, available, cfg_path=None):
         return None, notes
 
     available = set(available)
+    assignment = _fill_from_unnamed_textures(assignment, mesh_zl, available, notes)
     lower_lookup = {name.lower(): name for name in available}
     keys_by_footprint = {}
     resolved = {}

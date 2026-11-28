@@ -477,7 +477,8 @@ def build_tile(tile):
 
     timer = time.time()
 
-    tile.zone_list = AZONE.merge_zone_lists(tile.zone_list, _airport_zones(tile))
+    # Built in the order the config is saved in, finest zone first.
+    tile.zone_list = AZONE.finest_first(AZONE.merge_zone_lists(tile.zone_list, _airport_zones(tile)))
     tile.write_to_config()
 
     if not IMG.initialize_local_combined_providers_dict(tile):

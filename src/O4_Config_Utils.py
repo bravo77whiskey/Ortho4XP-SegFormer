@@ -396,10 +396,10 @@ class Tile:
         try:
             f = open(config_file, "w")
             # Rings can surround a tile without having a vertex inside it.
-            tile_zones = [
+            tile_zones = AZONE.finest_first([
                 zone for zone in zone_source
                 if ZONE.zone_intersects_tile(zone, self.lat, self.lon)
-            ]
+            ])
             for var in list_tile_vars:
                 if var == "zone_list":
                     f.write(var + "=" + str(tile_zones) + "\n")
@@ -1171,10 +1171,10 @@ class Ortho4XP_Config(tk.Toplevel):
             # Apply changes to update global variables
             self.apply_changes("tile")
             # Get zones only for the tile
-            tile_zones = [
+            tile_zones = AZONE.finest_first([
                 zone for zone in globals()["zone_list"]
                 if ZONE.zone_intersects_tile(zone, lat, lon)
-            ]
+            ])
             for var in list_tile_vars:
                 if var == "zone_list":
                     f.write(var + "=" + str(tile_zones) + "\n")
@@ -1525,6 +1525,7 @@ class Ortho4XP_Config(tk.Toplevel):
                 for zone in ast.literal_eval(self.v_["zone_list"].get()):
                     if zone not in globals()["zone_list"]:
                         globals()["zone_list"].append(zone)
+                globals()["zone_list"][:] = AZONE.finest_first(globals()["zone_list"])
             if tab == "app":
                 list_vars = list_app_vars
             for var in list_vars:

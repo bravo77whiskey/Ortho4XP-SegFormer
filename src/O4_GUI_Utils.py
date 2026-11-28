@@ -828,9 +828,9 @@ class Ortho4XP_GUI(tk.Tk):
                 # Update main window GUI values
                 self.default_website.set(CFG.default_website)
                 self.default_zl.set(CFG.default_zl)
-            CFG.zone_list = AZONE.merge_zone_lists(
+            CFG.zone_list = AZONE.finest_first(AZONE.merge_zone_lists(
                 CFG.zone_list, AZONE.read_tile_zones(tile_cfg_file)
-            )
+            ))
             self.tile_cfg_exists.set(True)
             UI.vprint(1, f"Configuration loaded for tile at {lat} {lon}")
             f.close()
