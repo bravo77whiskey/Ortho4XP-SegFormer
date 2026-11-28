@@ -691,6 +691,39 @@ class AirportInsideTests(unittest.TestCase):
         self.assertFalse(inside[150, 50])
         self.assertIsNone(VEG._airport_inside_mask([no_boundary], 1.02, 1.0, 10.0, 10.02, 200, 200))
 
+    def _estate(self):
+        # Boundary round the whole texture (~2.2 km); a 45 m runway along
+        # lat 0.01 from lon 10.005 to 10.015, and an apron in the SW corner.
+        ring = [(10.0, 0.0), (10.02, 0.0), (10.02, 0.02), (10.0, 0.02), (10.0, 0.0)]
+        apron = [(10.001, 0.001), (10.003, 0.001), (10.003, 0.003), (10.001, 0.003)]
+        rwy = APT.Runway(45.0, 0.01, 10.005, 0.0, 3, 0.01, 10.015, 0.0, 3)
+        return APT.Airport("A", "p", [(apron, [])], [(ring, [])], 0.01, 10.01, 500.0, None, [rwy])
+
+    def test_canopy_decides_only_on_the_airfield(self):
+        with mock.patch.dict(os.environ, {"O4_VEG_CANOPY_AIRFIELD_ONLY": "1"}):
+            decides = VEG._canopy_decides_mask([self._estate()], 0.02, 0.0, 10.0, 10.02, 200, 200)
+        self.assertTrue(decides[100, 100])      # on the runway
+        self.assertTrue(decides[88, 100])       # in its strip, ~130 m off the centreline
+        self.assertFalse(decides[70, 100])      # ~330 m off it: woods there count as outside
+        self.assertTrue(decides[180, 20])       # on the apron
+        self.assertTrue(decides[167, 20])       # ~35 m north of it, under the clearance
+        self.assertFalse(decides[150, 20])      # ~200 m north of it
+        self.assertFalse(decides[20, 180])      # far corner of the boundary
+
+    def test_whole_boundary_without_the_airfield_rule(self):
+        for value in ("0", ""):   # off, and off by default
+            with mock.patch.dict(os.environ, {"O4_VEG_CANOPY_AIRFIELD_ONLY": value}):
+                decides = VEG._canopy_decides_mask([self._estate()], 0.02, 0.0, 10.0, 10.02, 200, 200)
+            self.assertTrue(decides.all())
+
+    def test_boundary_without_airfield_on_the_texture_decides_nowhere(self):
+        # The texture holds only the far side of the boundary.
+        estate = self._estate()
+        ring = [(10.0, 0.0), (10.06, 0.0), (10.06, 0.02), (10.0, 0.02), (10.0, 0.0)]
+        estate = estate._replace(boundaries=[(ring, [])])
+        with mock.patch.dict(os.environ, {"O4_VEG_CANOPY_AIRFIELD_ONLY": "1"}):
+            self.assertIsNone(VEG._canopy_decides_mask([estate], 0.02, 0.0, 10.04, 10.06, 200, 200))
+
 
 if __name__ == "__main__":
     unittest.main()

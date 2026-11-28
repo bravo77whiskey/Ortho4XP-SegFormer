@@ -1082,6 +1082,58 @@ def _airport_inside_mask(airports, lat_n, lat_s, lon_w, lon_e, img_h, img_w):
     return out.astype(bool)
 
 
+# The canopy network reads dense, dark West African bush and forest as flat
+# ground (DNMM, DNAA: 0-0.3 m where the ortho shows closed canopy), so a
+# boundary drawn round a whole estate left its woods bare. It keeps deciding
+# only on the airfield proper: the runway strips (O4_Apt_Pavement
+# STRIP_HALF_WIDTH_M / STRIP_END_M) and within AIRFIELD_CLEAR_M of any
+# pavement. The rest of the boundary takes its trees as outside airports.
+# Setting veg_canopy_airfield_only, off by default.
+AIRFIELD_CLEAR_M = 40.0
+
+
+def _canopy_airfield_only():
+    """Setting veg_canopy_airfield_only, passed in as O4_VEG_CANOPY_AIRFIELD_ONLY; off unless 1."""
+    return _veg_flag("O4_VEG_CANOPY_AIRFIELD_ONLY", default=False)
+
+
+def _airfield_mask(airports, lat_n, lat_s, lon_w, lon_e, img_h, img_w):
+    """Runway strips and pavement grown by AIRFIELD_CLEAR_M, as a bool mask."""
+    out = np.zeros((img_h, img_w), np.uint8)
+    mpp_y = (lat_n - lat_s) * 110574.0 / img_h
+    mpp_x = (lon_e - lon_w) * 111320.0 * math.cos(math.radians((lat_n + lat_s) / 2)) / img_w
+
+    def px(lon, lat):
+        return [int(round((lon - lon_w) / (lon_e - lon_w) * img_w)),
+                int(round((lat_n - lat) / (lat_n - lat_s) * img_h))]
+
+    for a in airports:
+        for outer, holes in a.pavement or ():
+            if len(outer) >= 3:
+                cv2.fillPoly(out, [np.array([px(*p) for p in outer], np.int32)], 1)
+    grow = max(1, int(round(AIRFIELD_CLEAR_M / max(1e-6, min(mpp_x, mpp_y)))))
+    if out.any():
+        out = cv2.dilate(out, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1,) * 2))
+    for a in airports:
+        for r in a.runways or ():
+            half = APT.STRIP_HALF_WIDTH_M[0] if r.width >= 30.0 else APT.STRIP_HALF_WIDTH_M[1]
+            strip = APT._runway_rect(2 * half, r.lat1, r.lon1, APT.STRIP_END_M,
+                                     r.lat2, r.lon2, APT.STRIP_END_M)
+            if strip:
+                cv2.fillPoly(out, [np.array([px(*p) for p in strip], np.int32)], 1)
+    return out.astype(bool)
+
+
+def _canopy_decides_mask(airports, lat_n, lat_s, lon_w, lon_e, img_h, img_w):
+    """Where the canopy network decides the trees: the airports' airfields
+    inside their boundaries, or None where that is nowhere on the texture."""
+    inside = _airport_inside_mask(airports, lat_n, lat_s, lon_w, lon_e, img_h, img_w)
+    if inside is None or not _canopy_airfield_only():
+        return inside
+    inside &= _airfield_mask(airports, lat_n, lat_s, lon_w, lon_e, img_h, img_w)
+    return inside if inside.any() else None
+
+
 def _airports_signature(airports):
     """Cache-key part for the airport boundaries one texture sees."""
     return tuple(sorted(
@@ -1104,7 +1156,8 @@ def _veg_feature_sig():
         FOREST_HEIGHTS.BAND_HEIGHTS_M, FOREST_HEIGHTS.MIN_GAIN_M,
         _summer_leaves_enabled(), FOREST_HEIGHTS.SUMMER_KIND,
         _approach_heights_enabled(), FOREST_HEIGHTS.CAP_LEVELS_M, APPROACH.SIGNATURE,
-        _canopy_airports_only(),
+        _canopy_airports_only(), _canopy_airfield_only(), AIRFIELD_CLEAR_M,
+        APT.STRIP_HALF_WIDTH_M, APT.STRIP_END_M,
         _forest_holes_enabled(), _forest_hole_min_m2(),
         _spacing_rules_enabled(), _cell_rules(), HOLE_CERTAIN_FRAC,
         _osm_forest_rescue_enabled(), _osm_rescue_rangeland_enabled(),
@@ -3698,7 +3751,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         airport_sig = None
         if canopy_maps is not None:
             if _canopy_airports_only():
-                canopy_inside = _airport_inside_mask(
+                canopy_inside = _canopy_decides_mask(
                     tile_airports, lat_n, lat_s, lon_w, lon_e, img_h, img_w)
                 airport_sig = _airports_signature(tile_airports) if canopy_inside is not None else ()
             else:

@@ -595,6 +595,18 @@ cfg_tile_vars = {
                 "courtyard trees and gully tree lines; trees it puts on "
                 "buildings or roads are cut by the exclusions. 0 turns it off.",
     },
+    "veg_canopy_airfield_only": {
+        "type": bool,
+        "default": False,
+        "short_name": "veg_can_field",
+        "hint": "ZL18/19, inside airport boundaries: the canopy model decides "
+                "trees only on the airfield itself (runway strips and within "
+                "40 m of pavement). The rest of the boundary gets its trees as "
+                "outside airports, from the land-cover forests and canopy "
+                "height. For airports whose boundary takes in woods the canopy "
+                "model reads as flat ground (dense tropical bush, DNMM). Off: "
+                "the canopy model decides in the whole boundary.",
+    },
     "veg_canopy_fast_attention": {
         "type": bool,
         "default": True,
@@ -1249,6 +1261,7 @@ list_veg_vars = [
     "veg_canopy_min_conf",
     "veg_canopy_seg_min_h_m",
     "veg_canopy_add_min_h_m",
+    "veg_canopy_airfield_only",
     "veg_canopy_fast_attention",
     "veg_forest_holes",
     "veg_point_tree_max_cells",
@@ -1425,6 +1438,7 @@ settings_sections = (
                        "veg_density_half_res")),
         ("Canopy model (ZL18+)", ("veg_canopy", "veg_canopy_min_conf",
                                   "veg_canopy_seg_min_h_m", "veg_canopy_add_min_h_m",
+                                  "veg_canopy_airfield_only",
                                   "veg_canopy_fast_attention")),
         ("Forest shape and height", ("veg_forest_holes", "veg_point_tree_max_cells",
                                      "veg_hole_certain_cells", "veg_hole_unsure_cells",

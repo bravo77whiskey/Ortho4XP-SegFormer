@@ -108,7 +108,7 @@ class LowzoomPipelineTests(unittest.TestCase):
                 inside = np.zeros(shape, bool)
                 inside[12:30, 12:30] = True
                 patch(VEG, "_canopy_airports_only", return_value=True)
-                patch(VEG, "_airport_inside_mask", return_value=inside)
+                patch(VEG, "_canopy_decides_mask", return_value=inside)
                 patch(VEG, "_airports_signature", return_value=("airport",))
             patch(VEG, "_load_mesh_water_index", return_value=None)
             patch(VEG, "_load_osm_roads", return_value=[])
