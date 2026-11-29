@@ -874,6 +874,16 @@ cfg_tile_vars = {
                 "but the grass DSF, the build time and the disk used while "
                 "building grow with the area covered.",
     },
+    "grass_addon_orthos": {
+        "type": bool,
+        "default": True,
+        "short_name": "grass_photos",
+        "hint": "Where a scenery pack (usually a custom airport) drapes its own "
+                "orthophotos, colour the grass and decide built or bare ground "
+                "from those photos, since that is what the sim shows there, "
+                "instead of from the Ortho4XP imagery underneath. Only enabled "
+                "packs in scenery_packs.ini are read.",
+    },
     "grass_colour_detail_m": {
         "type": float,
         "default": 8.0,
@@ -1288,6 +1298,7 @@ list_veg_vars = [
     "grass_airport_buffer_m",
     "grass_full_tile",
     "grass_colour_detail_m",
+    "grass_addon_orthos",
     "veg_disable_cache",
     "veg_verbose_log",
     "segformer_patch_size",
@@ -1453,7 +1464,8 @@ settings_sections = (
                            "veg_simheaven_building_buffer_m", "veg_avoid_simheaven_forests",
                            "veg_simheaven_forest_buffer_m", "veg_exclude_lower_forests",
                            "veg_remove_embedded_trees", "veg_use_simheaven_asset_proximity")),
-        ("Grass", ("grass_enabled", "grass_airport_buffer_m", "grass_full_tile", "grass_colour_detail_m")),
+        ("Grass", ("grass_enabled", "grass_airport_buffer_m", "grass_full_tile", "grass_colour_detail_m",
+                   "grass_addon_orthos")),
         ("SegFormer", ("segformer_patch_size", "segformer_overlap", "segformer_batch_size")),
         ("Diagnostics", ("veg_disable_cache", "veg_verbose_log")),
     )),

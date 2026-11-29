@@ -46,6 +46,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+import O4_Addon_Orthos as AO
 import O4_Apt_Pavement as APT
 
 VEG_CLASSES = (2, 5, 7)                 # rangeland, tree, agriculture
@@ -82,6 +83,7 @@ class GrassSettings:
     green_chroma: float = 10.0
     sparse_density: float = 0.25        # DSF density of sparse (steppe) grass
     pave_buffer_m: float = 2.0
+    addon_orthos: bool = True           # see the photos scenery packs drape over the ortho
     workers: int = 0                    # 0 = max(2, min(8, cores - 4))
 
     @property
@@ -512,6 +514,7 @@ def _worker_init(cfg):
     _W.update(cfg)
     _W["roads"] = RoadIndex(cfg.pop("roads_raw"))
     _W.pop("roads_raw", None)
+    _W["photo_reader"] = AO.PhotoReader()
     cv2.setNumThreads(2)
 
 
@@ -557,6 +560,13 @@ def _pass1(src):
         zone_c = airport_zone(_W["airports"], bbox, hc, wc, mpp * c, s.airport_buffer_m)
     if not zone_c.any():
         return {"skip": None}
+    # Where a scenery pack drapes its own photo, the sim shows that photo, not
+    # the ortho: colour and the built/green tests read it instead.  The
+    # SegFormer classes stay the ortho's.
+    photo_share = 0.0
+    photos = AO.patches_in(_W.get("photos") or (), bbox)
+    if photos:
+        img, photo_share = AO.paint(img, bbox, photos, _W["photo_reader"])
     climate = _climate(0.5 * (lat_n + lat_s), 0.5 * (lon_w + lon_e))
     L = cv2.cvtColor(img.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
     grass, sparse = fused_grass(L, cls, mpp, climate, s.green_chroma)
@@ -586,6 +596,7 @@ def _pass1(src):
     rng = np.random.default_rng(zlib.crc32(key.encode()))
     sample = vals[rng.choice(len(vals), min(4000, len(vals)), replace=False)].astype(np.float32)
     meta = dict(key=key, bbox=bbox, mpp=mpp, h=h, w=w, c=c, hc=hc, wc=wc, climate=climate,
+                photo_km2=photo_share * h * w * mpp * mpp / 1e6,
                 grass_km2=float(sel.sum()) * mpp * mpp / 1e6, sparse_km2=float(sparse.sum()) * mpp * mpp / 1e6)
     # Masks wait on disk for pass 2: a whole tile of them is gigabytes.
     spill = os.path.join(_W["spill_dir"], key + "_grass1.npz")
@@ -805,8 +816,18 @@ class GrassHook:
         if self.dsftool_path:
             pavement += APT.pack_pavement(self.airports, self.lat, self.lon, self.dsftool_path,
                                           self.cache_dir, log=self.log)
+        photos = []
+        if s.addon_orthos and self.dsftool_path:
+            try:
+                photos = AO.find_photo_patches(self.custom_scenery_dir, self.lat, self.lon,
+                                               self.dsftool_path, self.cache_dir, log=self.log)
+            except Exception as exc:          # the ortho alone, as before
+                self.log(f"[Grass] addon photos not read: {exc}")
+            boxes = [self.sources[f][0] for f in self.class_maps]
+            photos = [p for p in photos if any(AO.patches_in([p], b) for b in boxes)]
         cfg = dict(lat=self.lat, lon=self.lon, settings=s, airports=self.airports, pavement=pavement,
-                   roads_raw=[r for r in roads if r.get("type") in ROAD_HALF_WIDTH_M], spill_dir=self.cache_dir)
+                   roads_raw=[r for r in roads if r.get("type") in ROAD_HALF_WIDTH_M], spill_dir=self.cache_dir,
+                   photos=photos)
         workers = s.workers or max(2, min(8, (os.cpu_count() or 4) - 4))
         # One BLAS/OpenMP thread per worker: many processes each starting a
         # thread per core oversubscribe the CPU.  Spawned workers inherit it.
@@ -859,8 +880,11 @@ class GrassHook:
                      points=sum(p["n_pts"] for p in parts),
                      grass_km2=round(sum(r["meta"]["grass_km2"] for r in results), 2),
                      sparse_km2=round(sum(r["meta"]["sparse_km2"] for r in results), 2),
+                     photo_km2=round(sum(r["meta"]["photo_km2"] for r in results), 2),
                      airports=[a.icao for a in self.airports], seconds=round(time.time() - t0, 1))
         where = "over the tile" if s.full_tile else f"around {len(self.airports)} airports"
         self.log(f"[Grass] {stats['polygons']} polygons, {stats['grass_km2']} km2 {where} "
-                 f"from {stats['textures']} textures ({stats['seconds']}s)")
+                 f"from {stats['textures']} textures"
+                 + (f", {stats['photo_km2']} km2 read from addon photos" if stats["photo_km2"] else "")
+                 + f" ({stats['seconds']}s)")
         return defs, "".join(p["text"] for p in parts), stats

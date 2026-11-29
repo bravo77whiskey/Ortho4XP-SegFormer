@@ -404,7 +404,8 @@ class PipelineWiringTest(unittest.TestCase):
 
     def test_grass_settings_reach_the_overlay(self):
         code = self._code(True)
-        self.assertIn("GrassSettings(airport_buffer_m=750.0, full_tile=False, colour_detail_m=8.0)", code)
+        self.assertIn("GrassSettings(airport_buffer_m=750.0, full_tile=False, colour_detail_m=8.0, "
+                      "addon_orthos=True)", code)
         self.assertIn("grass_settings   = _grass", code)
         self.assertRegex(code, r"grass_out_dsf    = '[^']*yOrtho4XP_Grass_Overlays[^']*\+10\+020\.dsf'")
 

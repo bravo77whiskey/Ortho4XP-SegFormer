@@ -389,6 +389,7 @@ grass_enabled     = True    # 3-d grass around airports, built by the veg overla
 grass_airport_buffer_m = 500.0
 grass_full_tile   = False   # grass over the whole tile, not just around airports
 grass_colour_detail_m = 8.0  # smallest grass colour patch kept apart from its neighbours
+grass_addon_orthos = True   # grass reads the photos scenery packs drape over the ortho
 
 bld_spacing_m     = 0.0
 bld_close_m       = 30.0
@@ -1020,7 +1021,8 @@ def process_veg_tile(lat, lon, build_dir, wait_for_bld_flag=None, cleanup_cache=
             f"import O4_Grass_Overlay as _GRASS\n"
             f"_grass = _GRASS.GrassSettings(airport_buffer_m={float(grass_airport_buffer_m)!r}, "
             f"full_tile={bool(grass_full_tile)!r}, "
-            f"colour_detail_m={float(grass_colour_detail_m)!r})\n"
+            f"colour_detail_m={float(grass_colour_detail_m)!r}, "
+            f"addon_orthos={bool(grass_addon_orthos)!r})\n"
             if grass_enabled else "_grass = None\n"
         ) +
         f"veg_overlay.run(\n"

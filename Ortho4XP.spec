@@ -48,6 +48,7 @@ added_datas = [
 # overlay_scripts/src to a remote GPU host. Every top-level O4_* import of a
 # listed module must be listed too (tests/spec_bundles_modules_test.py).
 OVERLAY_MODULES = [
+    "O4_Addon_Orthos",
     "O4_Agri_Structures",
     "O4_Airport_Zones",
     "O4_Approach_Heights",
