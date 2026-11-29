@@ -330,6 +330,7 @@ def _veg_tree_env():
         "O4_VEG_OSM_RESCUE_RANGELAND": "1" if veg_osm_rescue_rangeland else "0",
         "O4_VEG_TEXTURE_TREES": "1" if veg_texture_tree_check else "0",
         "O4_VEG_TEXTURE_WOODY": "1" if veg_texture_woody else "0",
+        "O4_VEG_TEXTURE_WOODY_AIRPORTS": "1" if veg_texture_woody_airports else "0",
         "O4_VEG_TEXTURE_DENSITY": "1" if veg_texture_density else "0",
         "O4_VEG_DENSITY_HALF": "1" if veg_density_half_res else "0",
         "O4_CANOPY_SDPA": "1" if veg_canopy_fast_attention else "0",
@@ -379,6 +380,7 @@ veg_upscale_gap_trees = True   # up to ZL16: add the trees SegFormer finds on th
 veg_osm_rescue_rangeland = True  # trees on SegFormer rangeland inside OSM forests
 veg_texture_tree_check = False  # ZL16+: green, leafy-looking texture patches planted with SegFormer forest
 veg_texture_woody = False  # ZL16+: woods both tree models miss, read from the texture (colour / crowns)
+veg_texture_woody_airports = False  # ... also inside airports, off the airfield itself
 veg_texture_density = True  # forest density from the texture instead of one fixed value
 veg_density_half_res = True  # that density worked out at half resolution
 veg_avoid_gfv2    = False

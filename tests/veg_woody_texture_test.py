@@ -230,7 +230,7 @@ class InputTests(unittest.TestCase):
 
 
 class WoodyPipelineTests(unittest.TestCase):
-    def run_texture(self, zl, *, enabled=True, airport=False, res_m=None, woody=None):
+    def run_texture(self, zl, *, enabled=True, airport=False, res_m=None, woody=None, airports_too=False):
         """Capture the mask handed to production polygonization."""
         seg = VEG.SEGFORMER
         name = f"34336_26384_BI{zl}.dds"
@@ -269,6 +269,10 @@ class WoodyPipelineTests(unittest.TestCase):
                 patch(VEG, "_canopy_airports_only", return_value=True)
                 patch(VEG, "_canopy_decides_mask", return_value=inside)
                 patch(VEG, "_airports_signature", return_value=("airport",))
+                field = np.zeros(shape, bool)
+                field[12:20, 12:30] = True                              # runway strip
+                patch(VEG, "_airfield_mask", return_value=field)
+                patch(VEG, "_texture_woody_airports", return_value=airports_too)
             patch(VEG, "_load_mesh_water_index", return_value=None)
             patch(VEG, "_load_osm_roads", return_value=[])
             patch(VEG, "_load_dds_mask_cache", return_value={
@@ -312,6 +316,17 @@ class WoodyPipelineTests(unittest.TestCase):
             self.assertFalse(masks[0][14:28, 14:28].any())
             self.assertTrue(masks[0][60:80, 60:80].all())
             self.assertTrue(calc.call_args.kwargs["ignore"][12:30, 12:30].all())   # not searched
+
+    def test_airports_setting_lets_woods_in_off_the_airfield(self):
+        for zl in (18, 19):
+            calc, masks, keys = self.run_texture(zl, airport=True, airports_too=True)
+            self.assertTrue(masks[0][23:28, 14:28].all())               # rest of the airport
+            self.assertFalse(masks[0][12:19, 12:30].any())              # the runway strip
+            ignore = calc.call_args.kwargs["ignore"]
+            self.assertTrue(ignore[12:20, 12:30].all())
+            self.assertFalse(ignore[22:30, 12:30].any())
+            _, _, off = self.run_texture(zl, airport=True)
+            self.assertNotEqual(keys[0]["lowzoom_sig"], off[0]["lowzoom_sig"])
 
     def test_resampling_happens_after_the_native_mask(self):
         calc, masks, _ = self.run_texture(16, res_m=8)

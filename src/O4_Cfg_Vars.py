@@ -746,8 +746,18 @@ cfg_tile_vars = {
                 "ZL16). For dense tropical bush, gallery forest and field trees "
                 "that SegFormer calls rangeland (West Africa). Crop fields, "
                 "grass and towns stay open; inside airports the canopy model "
-                "still decides. Searches only where the tree models plant nothing; "
-                "about 3-4 s per texture.",
+                "still decides (see veg_texture_woody_airports). Searches only "
+                "where the tree models plant nothing; about 3-4 s per texture.",
+    },
+    "veg_texture_woody_airports": {
+        "type": bool,
+        "default": False,
+        "short_name": "veg_tex_woody_apt",
+        "hint": "With veg_texture_woody: also plant those woods and single "
+                "trees inside airport boundaries, where otherwise only the "
+                "canopy model decides. The airfield itself (runway strips and "
+                "40 m around pavement) stays clear; runway approaches still "
+                "cap tree heights.",
     },
     "veg_texture_density": {
         "type": bool,
@@ -1307,6 +1317,7 @@ list_veg_vars = [
     "veg_osm_rescue_rangeland",
     "veg_texture_tree_check",
     "veg_texture_woody",
+    "veg_texture_woody_airports",
     "veg_texture_density",
     "veg_density_half_res",
     "veg_res_m",
@@ -1462,7 +1473,7 @@ settings_sections = (
                        "veg_simplify_m", "veg_excl_buffer_m", "veg_res_m",
                        "veg_upscale_gap_trees", "veg_osm_rescue_rangeland",
                        "veg_texture_tree_check", "veg_texture_woody",
-                       "veg_texture_density", "veg_density_half_res")),
+                       "veg_texture_woody_airports", "veg_texture_density", "veg_density_half_res")),
         ("Canopy model (ZL18+)", ("veg_canopy", "veg_canopy_min_conf",
                                   "veg_canopy_seg_min_h_m", "veg_canopy_add_min_h_m",
                                   "veg_canopy_airfield_only",

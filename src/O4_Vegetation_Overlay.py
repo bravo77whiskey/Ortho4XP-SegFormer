@@ -898,6 +898,23 @@ def _texture_woody_enabled():
     return _veg_flag("O4_VEG_TEXTURE_WOODY", default=False)
 
 
+def _texture_woody_airports():
+    """Setting veg_texture_woody_airports, passed in as O4_VEG_TEXTURE_WOODY_AIRPORTS; off unless 1."""
+    return _veg_flag("O4_VEG_TEXTURE_WOODY_AIRPORTS", default=False)
+
+
+def _woody_blocked(canopy_inside, airports, lat_n, lat_s, lon_w, lon_e):
+    """Where woods from the texture may not go: where the canopy network
+    decides, or with veg_texture_woody_airports only the airfield part of it
+    (runway strips and pavement). None: nowhere."""
+    if canopy_inside is None:
+        return None
+    if not _texture_woody_airports():
+        return canopy_inside
+    blocked = canopy_inside & _airfield_mask(airports, lat_n, lat_s, lon_w, lon_e, *canopy_inside.shape)
+    return blocked if blocked.any() else None
+
+
 def _use_texture_tree_check(zl):
     """ZL16 and up get the green-texture tree check when the setting is on."""
     return LOWZOOM.applies(zl) and _texture_tree_check_enabled()
@@ -983,10 +1000,14 @@ def _woody_known_ignore(veg_map, tree_support, upscale_trees, lowzoom_tree, cano
     if canopy_maps is not None:
         if _canopy_airports_only():
             inside = _canopy_decides_mask(tile_airports, lat_n, lat_s, lon_w, lon_e, *shape)
-            if inside is not None:
-                ignore |= inside
         else:
-            ignore[:] = True
+            inside = np.ones(shape, bool)
+        if inside is not None:
+            # there the canopy network's own trees are what gets planted
+            known = np.where(inside, CANOPY.tree_mask(canopy_maps, shape, *_canopy_rule()), known)
+            blocked = _woody_blocked(inside, tile_airports, lat_n, lat_s, lon_w, lon_e)
+            if blocked is not None:
+                ignore |= blocked
     return known, ignore
 
 
@@ -3768,7 +3789,8 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
                 # Not over what SegFormer calls water (dark rivers and ponds).
                 woody_tree[veg_map == SEGFORMER.CLASS_WATER] = 0
                 timings['woody'] += time.perf_counter() - _t
-                woody_sig = (WOODY.SIGNATURE, hashlib.sha256(woody_tree.tobytes()).hexdigest())
+                woody_sig = (WOODY.SIGNATURE, hashlib.sha256(woody_tree.tobytes()).hexdigest(),
+                             _texture_woody_airports())
 
         # Optionally downsample to a coarser resolution to reduce polygon count
         if res_m is not None and res_m > mpp:
@@ -3852,8 +3874,10 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
             tree_mask = np.where(canopy_inside, tree_mask, merged) if canopy_inside is not None else merged.copy()
         if woody_tree is not None:
             # Added to both models' trees; where the canopy network decides
-            # (airports, the airfield), it still does.
-            added = woody_tree if canopy_inside is None else woody_tree & ~canopy_inside
+            # (airports, the airfield), it still does, unless
+            # veg_texture_woody_airports lets them in off the airfield.
+            blocked = _woody_blocked(canopy_inside, tile_airports, lat_n, lat_s, lon_w, lon_e)
+            added = woody_tree if blocked is None else woody_tree & ~blocked
             tree_mask = tree_mask | added
 
         # ── Exclusion layer 1: SegFormer CLASS_BUILDING / CLASS_ROAD / CLASS_DEVELOPED
