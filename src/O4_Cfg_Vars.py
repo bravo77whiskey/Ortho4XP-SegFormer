@@ -746,8 +746,8 @@ cfg_tile_vars = {
                 "ZL16). For dense tropical bush, gallery forest and field trees "
                 "that SegFormer calls rangeland (West Africa). Crop fields, "
                 "grass and towns stay open; inside airports the canopy model "
-                "still decides. About 3-10 s per texture at ZL16-18, 15 s at "
-                "ZL19.",
+                "still decides. Searches only where the tree models plant nothing; "
+                "about 3-4 s per texture.",
     },
     "veg_texture_density": {
         "type": bool,

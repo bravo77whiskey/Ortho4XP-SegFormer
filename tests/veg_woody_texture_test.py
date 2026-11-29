@@ -163,6 +163,52 @@ class GalleryForestTests(unittest.TestCase):
             self.assertEqual(WOODY.woody_mask(rgb, self.MPP, 17).sum(), 0)
 
 
+class SearchWindowTests(unittest.TestCase):
+    """The crown search runs only where it can add trees."""
+
+    MPP = 0.3
+
+    def texture(self):
+        rng = np.random.default_rng(5)
+        img = _noisy((1024, 1024), (185, 165, 115), 4, rng)          # dry ground
+        for y in range(40, 1000, 70):
+            for x in range(40, 1000, 70):
+                cv2.circle(img, (x, y), 6, (45, 65, 30), -1)          # lone trees everywhere
+        return np.clip(img, 0, 255).astype(np.uint8)
+
+    def test_windows_skip_planted_and_ignored_parts(self):
+        img = self.texture()
+        known = np.zeros(img.shape[:2], bool)
+        known[:, :512] = True                                          # left half: mapped trees
+        ignore = np.zeros(img.shape[:2], bool)
+        ignore[512:, 512:] = True                                      # bottom right: a town
+        wins = WOODY._search_windows(WOODY._Texture(img), self.MPP, known, ignore, lone_only=False)
+        self.assertEqual(wins, [(0, 512, 512, 1024)])
+        self.assertIsNone(WOODY._search_windows(WOODY._Texture(img), self.MPP, None, None, False))
+
+    def test_windowed_search_finds_the_same_crowns(self):
+        img = self.texture()
+        whole = WOODY.woody_mask(img, self.MPP, 19)
+        with mock.patch.object(WOODY, "SEARCH_WHOLE", 2.0):
+            windowed = WOODY.woody_mask(img, self.MPP, 19, known=np.zeros(img.shape[:2], bool))
+        np.testing.assert_array_equal(whole, windowed)
+        known = np.zeros(img.shape[:2], bool)
+        known[:, :512] = True
+        part = WOODY.woody_mask(img, self.MPP, 19, known=known)
+        np.testing.assert_array_equal(part[:, 600:], whole[:, 600:])
+        self.assertFalse(part[:, :400].any())
+
+    def test_planted_trees_count_towards_the_minimum_area(self):
+        mask = np.zeros((400, 400), bool)
+        mask[100:150, 100:150] = True                                  # 225 m2 missed edge
+        known = np.zeros_like(mask)
+        known[100:300, 150:350] = True                                 # 3600 m2 mapped wood
+        self.assertFalse(WOODY._remove_small(mask, self.MPP, 2000, 0).any())
+        kept = WOODY._remove_small(mask, self.MPP, 2000, 0, counted=known)
+        self.assertTrue(kept[mask].all())
+        self.assertFalse(kept[known & ~mask].any())
+
+
 class InputTests(unittest.TestCase):
     def test_zl16_and_up(self):
         self.assertFalse(WOODY.applies(15))
@@ -192,6 +238,7 @@ class WoodyPipelineTests(unittest.TestCase):
         classes = np.full(shape, seg.CLASS_RANGELAND, np.int8)   # both models miss the bush
         classes[40:55, 40:55] = seg.CLASS_BUILDING
         classes[90:100, 20:30] = seg.CLASS_WATER
+        classes[100:110, 90:110] = seg.CLASS_TREE                  # SegFormer's own wood
         rgb = np.full((*shape, 3), [40, 80, 30], np.uint8)
         if woody is None:
             woody = np.zeros(shape, np.uint8)
@@ -228,7 +275,7 @@ class WoodyPipelineTests(unittest.TestCase):
                 "context_masks": {"forest": np.zeros(shape, np.uint8)}} if res_m is None else None)
             patch(VEG, "_osm_forest_rescue_enabled", return_value=False)
             patch(VEG, "_spacing_rules_enabled", return_value=False)
-            calc = patch(VEG.WOODY, "woody_mask", side_effect=lambda img, mpp, z: woody.copy())
+            calc = patch(VEG.WOODY, "woody_mask", side_effect=lambda img, mpp, z, **kw: woody.copy())
             patch(VEG, "_load_dds_polygon_cache", side_effect=lambda path, key: cache_keys.append(key))
             patch(VEG, "_process_tree_mask",
                   side_effect=lambda mask, **kwargs: captured.append(mask.copy()) or [])
@@ -252,12 +299,19 @@ class WoodyPipelineTests(unittest.TestCase):
             self.assertFalse(result[92:98, 22:28].any())    # so does SegFormer water
             self.assertFalse(result[115:, :].any())
             self.assertEqual(keys[0]["lowzoom_sig"][1][0], WOODY.SIGNATURE)
+            # the crown search is told what the models plant and what is excluded anyway
+            known, ignore = calc.call_args.kwargs["known"], calc.call_args.kwargs["ignore"]
+            self.assertTrue(known[100:110, 90:110].all())
+            self.assertFalse(known[60:80, 60:80].any())
+            self.assertTrue(ignore[40:55, 40:55].all() and ignore[90:100, 20:30].all())
+            self.assertFalse(ignore[60:80, 60:80].any())
 
     def test_canopy_still_decides_inside_airports(self):
         for zl in (18, 19):
-            _, masks, _ = self.run_texture(zl, airport=True)
+            calc, masks, _ = self.run_texture(zl, airport=True)
             self.assertFalse(masks[0][14:28, 14:28].any())
             self.assertTrue(masks[0][60:80, 60:80].all())
+            self.assertTrue(calc.call_args.kwargs["ignore"][12:30, 12:30].all())   # not searched
 
     def test_resampling_happens_after_the_native_mask(self):
         calc, masks, _ = self.run_texture(16, res_m=8)
@@ -268,7 +322,8 @@ class WoodyPipelineTests(unittest.TestCase):
     def test_off_by_default_changes_nothing(self):
         calc, masks, keys = self.run_texture(17, enabled=False)
         calc.assert_not_called()
-        self.assertFalse(masks[0].any() if masks else False)
+        if masks:                                   # only SegFormer's own wood
+            self.assertFalse(masks[0][:95].any() or masks[0][:, :85].any())
         self.assertIsNone(keys[0]["lowzoom_sig"])
 
     def test_mask_changes_invalidate_polygon_cache(self):

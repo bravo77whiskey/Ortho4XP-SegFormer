@@ -950,6 +950,46 @@ def _canopy_seg_min_h():
         return CANOPY_SEG_MIN_H_M
 
 
+def _woody_known_ignore(veg_map, tree_support, upscale_trees, lowzoom_tree, canopy_maps,
+                        mesh_water_mask, tile_airports, lat_n, lat_s, lon_w, lon_e):
+    """(trees the models plant, pixels whose woody result does not matter) at
+    the class map's size, so the texture crown search only looks where it
+    can add trees. Mirrors how the tree mask is put together below, without
+    its smoothing; ignored are water, SegFormer buildings / roads / developed
+    land (the exclusion removes trees there anyway) and where the canopy
+    network decides."""
+    shape = veg_map.shape
+    seg = veg_map == SEGFORMER.CLASS_TREE
+    if tree_support is not None:
+        seg = seg | tree_support
+    if upscale_trees is not None:
+        seg = seg | upscale_trees
+    add_min_h = _canopy_add_min_h()
+    canopy_add = (CANOPY.tree_mask(canopy_maps, shape, add_min_h)
+                  if canopy_maps is not None and add_min_h is not None else None)
+    if lowzoom_tree is not None:
+        # the texture tree check replaces SegFormer's trees, keeping canopy additions
+        known = lowzoom_tree > 0
+        if canopy_add is not None:
+            known = known | seg | canopy_add
+    else:
+        known = seg if canopy_add is None else seg | canopy_add
+    ignore = ((veg_map == SEGFORMER.CLASS_WATER) | (veg_map == SEGFORMER.CLASS_BUILDING)
+              | (veg_map == SEGFORMER.CLASS_ROAD) | (veg_map == SEGFORMER.CLASS_DEVELOPED))
+    if upscale_trees is not None:
+        ignore &= ~upscale_trees | (veg_map == SEGFORMER.CLASS_WATER)
+    if mesh_water_mask is not None and mesh_water_mask.shape == shape:
+        ignore |= mesh_water_mask > 0
+    if canopy_maps is not None:
+        if _canopy_airports_only():
+            inside = _canopy_decides_mask(tile_airports, lat_n, lat_s, lon_w, lon_e, *shape)
+            if inside is not None:
+                ignore |= inside
+        else:
+            ignore[:] = True
+    return known, ignore
+
+
 def _canopy_add_min_h():
     """O4_VEG_CANOPY_ADD_MIN_H: canopy height that adds trees outside airports; 'off' or 0: none."""
     raw = os.environ.get("O4_VEG_CANOPY_ADD_MIN_H", "").strip().lower()
@@ -3721,7 +3761,10 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
                 print(f"    [Veg] {fname}: texture and class map sizes differ; woods from the texture skipped", flush=True)
             else:
                 _t = time.perf_counter()
-                woody_tree = WOODY.woody_mask(img, mpp, zl)
+                known, ignore = _woody_known_ignore(
+                    veg_map, tree_support, upscale_trees, lowzoom_tree, canopy_maps,
+                    mesh_water_mask, tile_airports, lat_n, lat_s, lon_w, lon_e)
+                woody_tree = WOODY.woody_mask(img, mpp, zl, known=known, ignore=ignore)
                 # Not over what SegFormer calls water (dark rivers and ponds).
                 woody_tree[veg_map == SEGFORMER.CLASS_WATER] = 0
                 timings['woody'] += time.perf_counter() - _t
