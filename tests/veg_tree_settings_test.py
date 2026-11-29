@@ -38,6 +38,7 @@ NEW_VARS = (
     "veg_upscale_gap_trees",
     "veg_osm_rescue_rangeland",
     "veg_texture_tree_check",
+    "veg_texture_woody",
     "veg_texture_density",
     "veg_density_half_res",
     "veg_canopy_fast_attention",
@@ -154,6 +155,17 @@ class TextureTreeCheckTests(unittest.TestCase):
         env = TreeSettingsTests._env_for(self, veg_texture_tree_check=False)
         with mock.patch.dict(os.environ, env):
             self.assertFalse(VEG._use_texture_tree_check(16))
+
+
+class TextureWoodyTests(unittest.TestCase):
+    def test_off_by_default_and_the_setting_turns_it_on(self):
+        self.assertFalse(CFGVARS.cfg_vars["veg_texture_woody"]["default"])
+        with mock.patch.dict(os.environ, {"O4_VEG_TEXTURE_WOODY": ""}):
+            self.assertFalse(VEG._texture_woody_enabled())
+        for on in (True, False):
+            env = TreeSettingsTests._env_for(self, veg_texture_woody=on)
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(VEG._texture_woody_enabled(), on)
 
 
 class CanopyAirfieldOnlyTests(unittest.TestCase):

@@ -92,6 +92,7 @@ OVERLAY_MODULES = [
     "O4_Veg_Replacement",
     "O4_Veg_Density",
     "O4_Veg_Lowzoom",
+    "O4_Veg_Woody_Texture",
     "O4_Vegetation_Overlay",
 ]
 OVERLAY_DATA_FILES = [

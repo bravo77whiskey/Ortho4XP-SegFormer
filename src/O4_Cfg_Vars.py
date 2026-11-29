@@ -734,6 +734,21 @@ cfg_tile_vars = {
                 "farmland. Off: SegFormer decides the trees (with the 2x pass "
                 "at ZL16 and the OSM forest rescue), plus canopy trees at ZL18+.",
     },
+    "veg_texture_woody": {
+        "type": bool,
+        "default": False,
+        "short_name": "veg_tex_woody",
+        "hint": "ZL16 and up: plant woods the tree models miss, read from the "
+                "texture itself: dark-green areas of at least 1 ha at ZL16-18, "
+                "closed tree crowns at ZL19, plus single trees: round crowns "
+                "much darker than the open ground around them, planted at their "
+                "own size (from ~1 m radius at ZL19, 2.3 m at ZL17, 5 m at "
+                "ZL16). For dense tropical bush, gallery forest and field trees "
+                "that SegFormer calls rangeland (West Africa). Crop fields, "
+                "grass and towns stay open; inside airports the canopy model "
+                "still decides. About 3-10 s per texture at ZL16-18, 15 s at "
+                "ZL19.",
+    },
     "veg_texture_density": {
         "type": bool,
         "default": True,
@@ -1291,6 +1306,7 @@ list_veg_vars = [
     "veg_upscale_gap_trees",
     "veg_osm_rescue_rangeland",
     "veg_texture_tree_check",
+    "veg_texture_woody",
     "veg_texture_density",
     "veg_density_half_res",
     "veg_res_m",
@@ -1445,8 +1461,8 @@ settings_sections = (
         ("Tree mask", ("veg_density", "veg_close_m", "veg_open_m", "veg_min_area_m2",
                        "veg_simplify_m", "veg_excl_buffer_m", "veg_res_m",
                        "veg_upscale_gap_trees", "veg_osm_rescue_rangeland",
-                       "veg_texture_tree_check", "veg_texture_density",
-                       "veg_density_half_res")),
+                       "veg_texture_tree_check", "veg_texture_woody",
+                       "veg_texture_density", "veg_density_half_res")),
         ("Canopy model (ZL18+)", ("veg_canopy", "veg_canopy_min_conf",
                                   "veg_canopy_seg_min_h_m", "veg_canopy_add_min_h_m",
                                   "veg_canopy_airfield_only",

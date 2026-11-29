@@ -56,6 +56,7 @@ import O4_Landcover_Inference as SEGFORMER
 import O4_Veg_Density as DENSITY
 import O4_Forest_Stands as STANDS
 import O4_Veg_Lowzoom as LOWZOOM
+import O4_Veg_Woody_Texture as WOODY
 import O4_Canopy_Height as CANOPY
 import O4_Forest_Spacing as FOREST_SPACING
 import O4_Tree_Sizes as TREE_SIZES
@@ -890,6 +891,11 @@ def _upscale_gap_trees_enabled():
 def _texture_tree_check_enabled():
     """Setting veg_texture_tree_check, passed in as O4_VEG_TEXTURE_TREES; off unless 1."""
     return _veg_flag("O4_VEG_TEXTURE_TREES", default=False)
+
+
+def _texture_woody_enabled():
+    """Setting veg_texture_woody, passed in as O4_VEG_TEXTURE_WOODY; off unless 1."""
+    return _veg_flag("O4_VEG_TEXTURE_WOODY", default=False)
 
 
 def _use_texture_tree_check(zl):
@@ -3160,6 +3166,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         'bld_wait': 0.0,
         'canopy': 0.0,
         'lowzoom': 0.0,
+        'woody': 0.0,
         'density': 0.0,
     }
 
@@ -3700,6 +3707,26 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
             # RGB can change independently of the reusable SegFormer cache.
             lowzoom_sig = (LOWZOOM.SIGNATURE, hashlib.sha256(lowzoom_tree.tobytes()).hexdigest())
 
+        # Woods both tree models miss, read from the texture (veg_texture_woody).
+        woody_tree = None
+        woody_sig = None
+        if _texture_woody_enabled() and WOODY.applies(zl) and not mesh_water_full:
+            if img is None:
+                _t = time.perf_counter()
+                img = _load_source_image(fname, _source_mode, _orthophoto_dir)
+                timings['dds_load'] += time.perf_counter() - _t
+            if img is None:
+                print(f"    [Veg] {fname}: woods from the texture need the source image, which could not be read; skipped", flush=True)
+            elif img.shape[:2] != veg_map.shape:
+                print(f"    [Veg] {fname}: texture and class map sizes differ; woods from the texture skipped", flush=True)
+            else:
+                _t = time.perf_counter()
+                woody_tree = WOODY.woody_mask(img, mpp, zl)
+                # Not over what SegFormer calls water (dark rivers and ponds).
+                woody_tree[veg_map == SEGFORMER.CLASS_WATER] = 0
+                timings['woody'] += time.perf_counter() - _t
+                woody_sig = (WOODY.SIGNATURE, hashlib.sha256(woody_tree.tobytes()).hexdigest())
+
         # Optionally downsample to a coarser resolution to reduce polygon count
         if res_m is not None and res_m > mpp:
             scale   = mpp / res_m
@@ -3724,6 +3751,9 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
             if lowzoom_tree is not None:
                 lowzoom_tree = cv2.resize(
                     lowzoom_tree, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
+            if woody_tree is not None:
+                woody_tree = cv2.resize(
+                    woody_tree, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
             img_h, img_w = veg_map.shape
             mpp = dds_m_per_px(lat_n, lat_s, lon_w, lon_e, img_h, img_w)
 
@@ -3777,6 +3807,11 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
             # ZL18+: the merge also keeps the canopy trees; airports stay canopy-decided.
             merged = lowzoom_tree | tree_mask if canopy_added is not None else lowzoom_tree
             tree_mask = np.where(canopy_inside, tree_mask, merged) if canopy_inside is not None else merged.copy()
+        if woody_tree is not None:
+            # Added to both models' trees; where the canopy network decides
+            # (airports, the airfield), it still does.
+            added = woody_tree if canopy_inside is None else woody_tree & ~canopy_inside
+            tree_mask = tree_mask | added
 
         # ── Exclusion layer 1: SegFormer CLASS_BUILDING / CLASS_ROAD / CLASS_DEVELOPED
         # Dilate by excl_buffer_m to catch morphological bleed from close operation
@@ -4136,7 +4171,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
             ),
             covered_fracs=_covered_fracs,
             airport_sig=(airport_sig, approach_sig),
-            lowzoom_sig=lowzoom_sig,
+            lowzoom_sig=lowzoom_sig if woody_sig is None else (lowzoom_sig, woody_sig),
             density_sig=DENSITY.signature() if tree_prob is not None else None,
         )
         _poly_cached = None
@@ -4475,7 +4510,8 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         f"dsf_compile={timings['dsf_compile']:.1f}s  "
         f"bld_wait={timings['bld_wait']:.1f}s  "
         f"canopy={timings['canopy']:.1f}s  "
-        f"lowzoom_rgb={timings['lowzoom']:.1f}s density={timings['density']:.1f}s"
+        f"lowzoom_rgb={timings['lowzoom']:.1f}s woody_rgb={timings['woody']:.1f}s "
+        f"density={timings['density']:.1f}s"
     )
 
     _print_tile_summary(n_tree, n_grass)
