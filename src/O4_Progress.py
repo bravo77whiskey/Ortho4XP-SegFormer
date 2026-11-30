@@ -48,6 +48,7 @@ STEP_NAMES = {
     "ovl": "Overlays",
     "bld_overlay": "BLD",
     "veg_overlay": "VEG",
+    "grass_overlay": "GRASS",
 }
 
 # What UI.progress_bar(nbr, ...) measures inside each step. Bar 1 is the

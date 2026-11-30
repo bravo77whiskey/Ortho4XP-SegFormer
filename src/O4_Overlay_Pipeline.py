@@ -389,7 +389,7 @@ veg_use_gfv2_asset_proximity = False
 veg_res_m         = 0.0     # 0 = native DDS resolution
 veg_disable_cache = False
 veg_verbose_log = False
-grass_enabled     = True    # 3-d grass around airports, built by the veg overlay into its own pack
+grass_enabled     = True    # retired: grass is its own step (process_grass_tile); kept loadable
 grass_airport_buffer_m = 500.0
 grass_full_tile   = False   # grass over the whole tile, not just around airports
 grass_colour_detail_m = 8.0  # smallest grass colour patch kept apart from its neighbours
@@ -923,8 +923,7 @@ def _veg_cache_cleanup(cache_dir):
     if veg_disable_cache:
         _purge_overlay_cache(
             cache_dir,
-            ['*_veg.npy', '*_vegtree.npy', '*_vegprob.npy', '*_vegcanopy.npy', '*_vegaux.pkl', '*_vegpoly.pkl',
-             '*_grasscls.npy', '*_grass1.npz'],
+            ['*_veg.npy', '*_vegtree.npy', '*_vegprob.npy', '*_vegcanopy.npy', '*_vegaux.pkl', '*_vegpoly.pkl'],
             'veg',
         )
     else:
@@ -975,7 +974,6 @@ def process_veg_tile(lat, lon, build_dir, wait_for_bld_flag=None, cleanup_cache=
     res_m            = None if veg_res_m <= 0 else veg_res_m
     dsftool          = _dsftool_path()
     out_dsf          = _dsf_output_path(lat, lon, 'yOrtho4XP_Veg_Overlays')
-    grass_out_dsf    = _dsf_output_path(lat, lon, 'yOrtho4XP_Grass_Overlays')
     custom_scenery_dir = _scenery_paths()
     remote_host      = _resolve_remote_host()
     status_path      = os.path.join(cache_dir, 'veg_overlay_status.json')
@@ -1021,14 +1019,6 @@ def process_veg_tile(lat, lon, build_dir, wait_for_bld_flag=None, cleanup_cache=
         f"SEG._dsftool     = {dsftool!r}\n"
         + _remote_activation_code(remote_host) +
         f"import O4_Vegetation_Overlay as veg_overlay\n"
-        + (
-            f"import O4_Grass_Overlay as _GRASS\n"
-            f"_grass = _GRASS.GrassSettings(airport_buffer_m={float(grass_airport_buffer_m)!r}, "
-            f"full_tile={bool(grass_full_tile)!r}, "
-            f"colour_detail_m={float(grass_colour_detail_m)!r}, "
-            f"addon_orthos={bool(grass_addon_orthos)!r})\n"
-            if grass_enabled else "_grass = None\n"
-        ) +
         f"veg_overlay.run(\n"
         f"    tex_dir          = {tex_dir!r},\n"
         f"    lat              = {lat!r},\n"
@@ -1059,8 +1049,6 @@ def process_veg_tile(lat, lon, build_dir, wait_for_bld_flag=None, cleanup_cache=
         f"    bld_excl_m       = {0.0 if veg_disable_cache else 10.0!r},\n"
         f"    dsftool_path     = {dsftool!r},\n"
         f"    custom_scenery_dir = {custom_scenery_dir!r},\n"
-        f"    grass_settings   = _grass,\n"
-        f"    grass_out_dsf    = {grass_out_dsf!r},\n"
         f")\n"
     )
     ret = None
@@ -1079,6 +1067,79 @@ def process_veg_tile(lat, lon, build_dir, wait_for_bld_flag=None, cleanup_cache=
         exclude_lower_forests, remove_embedded_trees,
     )
     print(f"[Veg] Done for tile +{lat:02d}+{lon:03d}.", flush=True)
+
+
+def _grass_cache_cleanup(cache_dir):
+    """The grass step's end-of-run cleanup of the tile cache folder.
+
+    Its own files always go; the shared sidecar caches (parsed OSM, DSF text)
+    follow the vegetation overlay's cache setting, whose class maps it reuses.
+    """
+    if veg_disable_cache:
+        _purge_overlay_cache(cache_dir, (), 'grass')
+    else:
+        _cleanup_overlay_cache(cache_dir, ('*_grasscls.npy', '*_grass1.npz'), (), 'grass',
+                               'working files')
+
+
+def process_grass_tile(lat, lon, build_dir):
+    """Grass around the tile's airports (O4_Grass_Overlay), a step of its own.
+
+    It takes the vegetation overlay's cached SegFormer class maps of the
+    textures it needs when they are there (vegetation cache on), and infers
+    the rest itself. Writes, or removes, the tile's DSF in
+    yOrtho4XP_Grass_Overlays. Raises when it fails; True when it is done.
+    """
+    print(f"[Grass] Starting for tile +{lat:02d}+{lon:03d} …", flush=True)
+    tex_dir   = os.path.join(build_dir, 'textures')
+    cache_dir = _overlay_cache_dir(lat, lon)
+    if not _check_tile_imagery(tex_dir, lat, lon, "grass overlay"):
+        return
+    if not _auto_setup():
+        raise RuntimeError(
+            "Overlay setup failed — torch could not be installed into .venv. "
+            "Check the log for errors; setup is retried on the next overlay run."
+        )
+    os.makedirs(cache_dir, exist_ok=True)
+    dsftool = _dsftool_path()
+    out_dsf = _dsf_output_path(lat, lon, 'yOrtho4XP_Grass_Overlays')
+    custom_scenery_dir = _scenery_paths()
+    remote_host = _resolve_remote_host()
+    code = (
+        f"import O4_Landcover_Inference as SEG\n"
+        f"SEG.segformer_patch_size = {segformer_patch_size!r}\n"
+        f"SEG.segformer_overlap    = {segformer_overlap!r}\n"
+        f"SEG.segformer_batch_size = {segformer_batch_size!r}\n"
+        f"SEG._dsftool     = {dsftool!r}\n"
+        + _remote_activation_code(remote_host) +
+        f"import O4_Grass_Overlay as GRASS\n"
+        f"GRASS.run(\n"
+        f"    tex_dir            = {tex_dir!r},\n"
+        f"    lat                = {lat!r},\n"
+        f"    lon                = {lon!r},\n"
+        f"    out_dsf            = {out_dsf!r},\n"
+        f"    cache_dir          = {cache_dir!r},\n"
+        f"    custom_scenery_dir = {custom_scenery_dir!r},\n"
+        f"    dsftool_path       = {dsftool!r},\n"
+        f"    settings           = GRASS.GrassSettings("
+        f"airport_buffer_m={float(grass_airport_buffer_m)!r}, "
+        f"full_tile={bool(grass_full_tile)!r}, "
+        f"colour_detail_m={float(grass_colour_detail_m)!r}, "
+        f"addon_orthos={bool(grass_addon_orthos)!r}),\n"
+        f"    reuse_cache        = {not veg_disable_cache!r},\n"
+        f")\n"
+    )
+    try:
+        ret = _run_venv(code)
+        if ret != 0:
+            if _red_flag_set():
+                print("[Grass] Interrupted by user.", flush=True)
+                return
+            raise RuntimeError(f"Grass overlay subprocess failed (exit {ret})")
+    finally:
+        _grass_cache_cleanup(cache_dir)
+    print(f"[Grass] Done for tile +{lat:02d}+{lon:03d}.", flush=True)
+    return True
 
 
 def process_bld_tile(lat, lon, build_dir, cleanup_cache=True):

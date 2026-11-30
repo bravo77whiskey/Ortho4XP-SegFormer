@@ -41,6 +41,7 @@ STEPS = (
     "ovl",
     "bld_overlay",
     "veg_overlay",
+    "grass_overlay",
 )
 
 STEP_LABELS = {
@@ -53,6 +54,7 @@ STEP_LABELS = {
     "ovl": "Extract overlays",
     "bld_overlay": "Building overlay",
     "veg_overlay": "Vegetation overlay",
+    "grass_overlay": "Grass overlay",
 }
 
 # Step keys written by builds from before the overlay steps were renamed.

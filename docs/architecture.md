@@ -13,8 +13,8 @@ torch, transformers and ultralytics installed:
 ```
 GUI / batch build (main process)
   O4_Tile_Utils / O4_GUI_Utils
-    -> O4_Overlay_Pipeline.apply_tile_settings(tile, ...)   copy the tile's bld_/veg_/segformer_ settings
-    -> O4_Overlay_Pipeline.process_bld_tile / process_veg_tile
+    -> O4_Overlay_Pipeline.apply_tile_settings(tile, ...)   copy the tile's bld_/veg_/grass_/segformer_ settings
+    -> O4_Overlay_Pipeline.process_bld_tile / process_veg_tile / process_grass_tile
          builds a short Python program and runs it with the .venv python
               import O4_Building_Overlay as bld_overlay
               bld_overlay.run(tex_dir=..., lat=..., ...)

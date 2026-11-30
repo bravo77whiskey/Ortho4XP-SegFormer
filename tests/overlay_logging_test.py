@@ -59,7 +59,7 @@ class OverlayLoggingTests(unittest.TestCase):
                 self.assertEqual(result, 0)
                 self.assertIn("No DDS files found", out.getvalue())
                 self.assertEqual("forced off for this run" in out.getvalue(), verbose)
-                self.assertIn("[Veg] Tile +47+008: tree polygons=0; grass polygons=0;", out.getvalue())
+                self.assertIn("[Veg] Tile +47+008: tree polygons=0; total generation time=", out.getvalue())
                 self.assertIn("total generation time=", out.getvalue())
 
     def test_building_tile_summary_is_unconditional_and_covers_the_whole_run(self):
@@ -82,7 +82,7 @@ class OverlayLoggingTests(unittest.TestCase):
             BLD._BuildingOverlayRun.execute(run)
         self.assertEqual(out.getvalue(), "")
 
-    def _cached_vegetation_run(self, verbose, trees, grass_count):
+    def _cached_vegetation_run(self, verbose, trees):
         with tempfile.TemporaryDirectory() as tmp:
             name = "34336_26384_BI16.dds"
             classes = np.zeros((32, 32), dtype=np.int8)
@@ -103,16 +103,6 @@ class OverlayLoggingTests(unittest.TestCase):
                 clock[0] += 120.0
                 return True
 
-            def grass_fixture(offset):
-                # Seven polygons may share one forest definition.
-                body = (f"BEGIN_POLYGON {offset} 230 2\nBEGIN_WINDING\n"
-                        "POLYGON_POINT 8.0 47.0\nPOLYGON_POINT 8.1 47.0\n"
-                        "POLYGON_POINT 8.1 47.1\nEND_WINDING\nEND_POLYGON\n")
-                return ["grass/tile/c00.for"], body * grass_count, {"polygons": grass_count}
-
-            hook = mock.Mock(sources={name: None})
-            hook.wants.return_value = False
-            hook.build.side_effect = grass_fixture
             out = StringIO()
             with (
                 mock.patch.object(SEG, "collect_source_texture_files",
@@ -130,7 +120,6 @@ class OverlayLoggingTests(unittest.TestCase):
                 mock.patch.object(VEG, "_load_osm_roads", return_value=[]),
                 mock.patch.object(SEG, "compile_dsf", side_effect=compile_fixture),
                 mock.patch.object(VEG, "validate_compiled_overlay", return_value=None),
-                mock.patch.object(GRASS, "GrassHook", return_value=hook),
                 mock.patch.object(GRASS, "remove_tile_assets"),
                 redirect_stdout(out),
             ):
@@ -138,38 +127,31 @@ class OverlayLoggingTests(unittest.TestCase):
                                 10, 3, 50, 3, False, verbose_log=verbose,
                                 use_simheaven=False, use_simheaven_asset_proximity=False,
                                 avoid_simheaven_buildings=False, avoid_simheaven_forests=False,
-                                use_leaf_type_maps=False, use_xp_forests=False, bld_excl_m=0,
-                                grass_settings=GRASS.GrassSettings() if grass_count else None)
-            # Trees and grass are separate packs side by side.
-            grass_output = (Path(tmp) / VEG.GRASS_PACK_NAME / "Earth nav data"
-                            / "+40+000" / "+47+008.dsf")
-            for path, wanted in ((output, trees), (grass_output, grass_count > 0)):
-                if wanted:
-                    self.assertEqual(path.read_bytes(), b"compiled fixture")
-                else:
-                    self.assertFalse(path.exists())
-            grass_sources = [source for source in text if "grass/" in source]
-            self.assertEqual(len(grass_sources), int(grass_count > 0))
-            self.assertEqual(len(text) - len(grass_sources), int(trees))
-            for source in grass_sources:
-                self.assertNotIn("sim/exclude", source)
-                self.assertEqual(source.count("BEGIN_POLYGON 0 230 2"), grass_count)
+                                use_leaf_type_maps=False, use_xp_forests=False, bld_excl_m=0)
+            if trees:
+                self.assertEqual(output.read_bytes(), b"compiled fixture")
+            else:
+                self.assertFalse(output.exists())
+            # Grass is its own step now: the vegetation overlay writes no grass.
+            self.assertFalse((Path(tmp) / GRASS.PACK_NAME).exists())
+            self.assertFalse(any("grass/" in source for source in text))
+            self.assertEqual(len(text), int(trees))
             return count, text, out.getvalue()
 
     def test_complete_vegetation_tile_summary_and_output_in_both_modes(self):
-        for trees, grass_count in ((True, 0), (True, 7), (False, 7), (False, 0)):
+        for trees in (True, False):
             generated = []
             for verbose in (False, True):
-                with self.subTest(trees=trees, grass_count=grass_count, verbose=verbose):
-                    count, text, log = self._cached_vegetation_run(verbose, trees, grass_count)
+                with self.subTest(trees=trees, verbose=verbose):
+                    count, text, log = self._cached_vegetation_run(verbose, trees)
                     self.assertEqual(count > 0, trees)
-                    self.assertIn(f"[Veg] Tile +47+008: tree polygons={count:,}; grass polygons={grass_count};", log)
+                    self.assertIn(f"[Veg] Tile +47+008: tree polygons={count:,}; total generation time=", log)
                     self.assertEqual(log.count("[Veg] Tile +47+008:"), 1)
-                    elapsed = 60.0 + 120.0 * trees + 120.0 * (grass_count > 0)
+                    elapsed = 60.0 + 120.0 * trees
                     self.assertIn(f"total generation time={elapsed:.1f}s", log)
                     self.assertIn("(cached)", log)
-                    self.assertEqual(f"DSF compiled → " in log.replace("Grass DSF compiled", ""), trees)
-                    self.assertEqual("Grass DSF compiled" in log, grass_count > 0)
+                    self.assertEqual("DSF compiled → " in log, trees)
+                    self.assertNotIn("Grass", log)
                     self.assertEqual("[Veg timing]" in log, verbose and trees)
                     self.assertEqual("vegetation context:" in log, verbose)
                     generated.append((count, text))

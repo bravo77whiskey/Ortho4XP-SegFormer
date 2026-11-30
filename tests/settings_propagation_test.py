@@ -37,25 +37,28 @@ def _calls(file_name: str) -> list[str]:
 
 
 class PipelineSettingsTests(unittest.TestCase):
-    def test_both_build_paths_apply_both_setting_lists(self):
+    def test_both_build_paths_apply_every_setting_list(self):
         for file_name in ("O4_GUI_Utils.py", "O4_Tile_Utils.py"):
             self.assertEqual(
                 sorted(_calls(file_name)),
-                ["list_bld_pipeline_vars", "list_veg_pipeline_vars"],
+                ["list_bld_pipeline_vars", "list_grass_pipeline_vars", "list_veg_pipeline_vars"],
                 file_name,
             )
 
     def test_every_pipeline_setting_is_a_tile_setting(self):
-        for name in CFGVARS.list_bld_pipeline_vars + CFGVARS.list_veg_pipeline_vars:
+        for name in (CFGVARS.list_bld_pipeline_vars + CFGVARS.list_veg_pipeline_vars
+                     + CFGVARS.list_grass_pipeline_vars):
             self.assertIn(name, CFGVARS.cfg_tile_vars, name)
 
     def test_apply_tile_settings_copies_every_listed_value(self):
-        names = CFGVARS.list_bld_pipeline_vars + CFGVARS.list_veg_pipeline_vars
+        names = (CFGVARS.list_bld_pipeline_vars + CFGVARS.list_veg_pipeline_vars
+                 + CFGVARS.list_grass_pipeline_vars)
         tile = types.SimpleNamespace(**{name: f"value-{name}" for name in names})
         saved = {name: getattr(PIPELINE, name) for name in names}
         try:
             PIPELINE.apply_tile_settings(tile, CFGVARS.list_bld_pipeline_vars)
             PIPELINE.apply_tile_settings(tile, CFGVARS.list_veg_pipeline_vars)
+            PIPELINE.apply_tile_settings(tile, CFGVARS.list_grass_pipeline_vars)
             for name in names:
                 self.assertEqual(getattr(PIPELINE, name), f"value-{name}", name)
         finally:

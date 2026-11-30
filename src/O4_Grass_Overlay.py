@@ -1,12 +1,12 @@
 """3-d grass around airports, coloured from the ortho underneath.
 
-Runs inside the vegetation overlay (O4_Vegetation_Overlay.run): GrassHook
-collects the SegFormer class maps the overlay already has for the textures an
-airport zone reaches, then builds the grass and hands its polygons back.  The
-overlay writes them to a DSF of their own in yOrtho4XP_Grass_Overlays, a pack
-apart from the trees: placed above exclusion zones meant for trees (and above
-the tree pack, whose tile-wide forest exclusion would otherwise remove it),
-the grass stays when the trees go.
+A build step of its own (run(), started by O4_Overlay_Pipeline.process_grass_tile):
+GrassTile finds the textures an airport zone reaches, takes their SegFormer
+class maps -- the vegetation overlay's cached ones when they are there, else
+it infers them itself -- builds the grass and writes it to a DSF of its own in
+yOrtho4XP_Grass_Overlays, a pack apart from the trees: placed above exclusion
+zones meant for trees (and above the tree pack, whose tile-wide forest
+exclusion would otherwise remove it), the grass stays when the trees go.
 
 Where grass grows, per pixel:
   * SegFormer vegetation (rangeland, tree, agriculture) unless the ortho looks
@@ -29,7 +29,7 @@ coarse mips).  Geometry: 24-blade tufts to 110 m, 10 wider blades to 220 m,
 then an empty mesh to 230 m, so the draw-distance edge is a mesh-to-mesh fade;
 the mandatory billboard is fully transparent.
 
-Per-texture work runs in a process pool (the overlay subprocess is started
+Per-texture work runs in a process pool (the step's subprocess is started
 with ``python -c``, so spawned workers import only this module).
 """
 
@@ -66,6 +66,14 @@ ROAD_HALF_WIDTH_M = {
 
 
 DEFAULT_COLOUR_DETAIL_M = 8.0
+
+PACK_NAME = "yOrtho4XP_Grass_Overlays"
+
+# The vegetation overlay reads ZL18+ textures shrunk to ZL17 scale (its
+# VEG_INFER_MAX_ZL) and caches that class map as <stem>_z17_veg.npy; up to
+# ZL17 the map is <stem>_veg.npy.  Grass reuses those caches and, without
+# them, infers the same way.
+INFER_MAX_ZL = 17
 
 
 @dataclass
@@ -716,7 +724,7 @@ def _pass2(job):
     return {"text": out.getvalue(), "n_poly": n_poly, "n_pts": n_pts}
 
 
-# ── the hook the vegetation overlay calls ────────────────────────────────────
+# ── the grass step ───────────────────────────────────────────────────────────
 def tile_name(lat, lon):
     lat, lon = int(math.floor(lat)), int(math.floor(lon))
     return f"{lat:+03d}{lon:+04d}"
@@ -727,13 +735,27 @@ def remove_tile_assets(pack_dir, lat, lon):
     shutil.rmtree(os.path.join(pack_dir, "grass", tile_name(lat, lon)), ignore_errors=True)
 
 
-class GrassHook:
-    """Collects class maps during the vegetation overlay, then builds grass.
+def infer_factor(zl):
+    """How many times smaller than its own size a texture is read (O4_VEG_ZL17_INFERENCE=0: never)."""
+    if os.environ.get("O4_VEG_ZL17_INFERENCE", "").strip().lower() in ("0", "false", "no", "off"):
+        return 1
+    return 2 ** max(0, int(zl) - INFER_MAX_ZL)
 
-    wants(fname) / take_class_map(fname, cls): called per texture while the
-    overlay has its class map.  build(def_offset): grass polygons as DSF text
-    with POLYGON_DEF indices starting at def_offset; returns
-    (polygon_def_paths, text, stats) or None.  cleanup(): drop the class maps.
+
+def cached_class_map_path(cache_dir, fname, zl):
+    """Where the vegetation overlay caches this texture's class map."""
+    if infer_factor(zl) > 1:
+        return os.path.join(cache_dir, fname.replace('.dds', f'_z{INFER_MAX_ZL}_veg.npy'))
+    return os.path.join(cache_dir, fname.replace('.dds', '_veg.npy'))
+
+
+class GrassTile:
+    """One tile's grass: the airport-zone textures, their class maps, the build.
+
+    collect_class_maps(): a class map for every zone texture.  build(def_offset):
+    grass polygons as DSF text with POLYGON_DEF indices starting at
+    def_offset; returns (polygon_def_paths, text, stats) or None.
+    cleanup(): drop the class maps.
     """
 
     def __init__(self, tex_dir, lat, lon, cache_dir, custom_scenery_dir, pack_dir, dsftool_path,
@@ -792,6 +814,44 @@ class GrassHook:
         np.save(path, cls[f // 2::f, f // 2::f] if f > 1 else cls)
         self.class_maps[fname] = path
 
+    def collect_class_maps(self, reuse_cache=True):
+        """The vegetation overlay's cached class map of each zone texture when
+        there is one (and reuse_cache), else SegFormer on the texture."""
+        import O4_Landcover_Inference as SEGFORMER
+        import O4_Progress as PROG
+        import O4_Texture_Selection as TEXSEL
+        t0 = time.time()
+        model = proc = device = None
+        n_cached = n_inferred = 0
+        names = sorted(self.sources)
+        PROG.emit(ev="items", done=0, total=len(names))
+        for i, fname in enumerate(names):
+            PROG.emit(ev="items", done=i)
+            zl = int(TEXSEL.TEXTURE_NAME_RE.match(fname).group(4))
+            cls = None
+            cached = cached_class_map_path(self.cache_dir, fname, zl)
+            if reuse_cache and os.path.exists(cached):
+                try:
+                    cls = np.load(cached)
+                    n_cached += 1
+                except Exception:
+                    cls = None
+            if cls is None:
+                try:
+                    img = np.asarray(Image.open(os.path.join(self.tex_dir, fname)).convert("RGB"))
+                except Exception as exc:          # unreadable disk sectors etc.: skip, don't abort
+                    self.log(f"[Grass] skipped {fname}: {exc}")
+                    continue
+                if model is None:
+                    model, proc, device = SEGFORMER.load_vegetation_model(device)
+                cls = SEGFORMER.run_inference_downscaled(model, device, img, proc, factor=infer_factor(zl))
+                del img
+                n_inferred += 1
+            self.take_class_map(fname, cls)
+        PROG.emit(ev="items", done=len(names))
+        self.log(f"[Grass] class maps: {n_cached} from the vegetation overlay's cache, "
+                 f"{n_inferred} inferred ({time.time() - t0:.1f}s)")
+
     def cleanup(self):
         for path in self.class_maps.values():
             try:
@@ -808,7 +868,7 @@ class GrassHook:
         s = self.settings
         missing = len(self.sources) - len(self.class_maps)
         if missing:
-            self.log(f"[Grass] {missing} zone textures had no class map from the overlay; skipped")
+            self.log(f"[Grass] {missing} zone textures had no class map; skipped")
         import O4_Building_Overlay as BLD
         roads = BLD._load_simheaven_network(self.custom_scenery_dir, self.lat, self.lon,
                                             self.dsftool_path, self.cache_dir) if self.dsftool_path else []
@@ -888,3 +948,106 @@ class GrassHook:
                  + (f", {stats['photo_km2']} km2 read from addon photos" if stats["photo_km2"] else "")
                  + f" ({stats['seconds']}s)")
         return defs, "".join(p["text"] for p in parts), stats
+
+
+# ── the grass DSF ────────────────────────────────────────────────────────────
+def pack_dir_of(dsf_path):
+    """<pack>/Earth nav data/<grid>/<tile>.dsf -> <pack>."""
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(dsf_path))))
+
+
+def remove_overlay(out_dsf, lat, lon, log=print):
+    """Delete a tile's grass DSF, then its forest files."""
+    try:
+        if os.path.exists(out_dsf):
+            os.remove(out_dsf)
+            log(f"Removed stale grass overlay {out_dsf}")
+    except OSError as exc:
+        log(f"Could not remove stale grass overlay {out_dsf}: {exc}")
+        return  # its forest files stay, so the old DSF still loads
+    remove_tile_assets(pack_dir_of(out_dsf), lat, lon)
+
+
+def write_overlay(out_dsf, lat, lon, result, log=print):
+    """Compile the tile's grass DSF, or remove it when there is no grass.
+
+    result is GrassTile.build(0)'s (polygon_def_paths, text, stats).  A failed
+    compile drops the tile's grass rather than keeping an old DSF next to
+    forest files the build has already rewritten.  True when written.
+    """
+    import O4_Landcover_Inference as SEGFORMER
+    import O4_Vegetation_Overlay as VEG
+    if not result:
+        remove_overlay(out_dsf, lat, lon, log)
+        return False
+    defs, body, _stats = result
+    os.makedirs(os.path.dirname(os.path.abspath(out_dsf)), exist_ok=True)
+    txt_path = out_dsf.replace('.dsf', '_grass.txt')
+    tmp_dsf = out_dsf + '.tmp'
+    lat_i, lon_i = int(math.floor(lat)), int(math.floor(lon))
+    with open(txt_path, 'w') as f:
+        f.write("PROPERTY sim/planet earth\n")
+        f.write("PROPERTY sim/overlay 1\n")
+        f.write(f"PROPERTY sim/west  {lon_i}\n")
+        f.write(f"PROPERTY sim/east  {lon_i + 1}\n")
+        f.write(f"PROPERTY sim/south {lat_i}\n")
+        f.write(f"PROPERTY sim/north {lat_i + 1}\n")
+        f.write("\n")
+        for p in defs:
+            f.write(f"POLYGON_DEF {p}\n")
+        f.write("\n")
+        f.write(body)
+    try:
+        if os.path.exists(tmp_dsf):
+            os.remove(tmp_dsf)
+    except OSError:
+        pass
+    ok = SEGFORMER.compile_dsf(txt_path, tmp_dsf)
+    if ok:
+        problem = VEG.validate_compiled_overlay(tmp_dsf)
+        if problem:
+            ok = False
+            log(f"Compiled grass DSF rejected: {problem}")
+    if ok:
+        os.replace(tmp_dsf, out_dsf)
+        log(f"Grass DSF compiled → {out_dsf}")
+        try:
+            os.remove(txt_path)
+        except OSError:
+            pass
+        return True
+    log(f"[Grass] DSFTool failed — text file kept at {txt_path}; no grass for this tile")
+    try:
+        if os.path.exists(tmp_dsf):
+            os.remove(tmp_dsf)
+    except OSError:
+        pass
+    remove_overlay(out_dsf, lat, lon, log)
+    return False
+
+
+def run(tex_dir, lat, lon, out_dsf, cache_dir, custom_scenery_dir, dsftool_path,
+        settings=None, reuse_cache=True, log=print):
+    """The grass step for one tile: build its grass and write (or remove) its DSF.
+
+    Returns the number of grass polygons.  A failure before the DSF is written
+    raises and leaves the tile's previous grass as it was; a DSF that does not
+    compile raises too, after removing the grass whose forest files were
+    already replaced.
+    """
+    t0 = time.time()
+    tile = GrassTile(tex_dir, lat, lon, cache_dir, custom_scenery_dir, pack_dir_of(out_dsf),
+                     dsftool_path, settings=settings, log=log)
+    result = None
+    try:
+        if tile.sources:
+            tile.collect_class_maps(reuse_cache)
+            result = tile.build(0)
+    finally:
+        tile.cleanup()
+    if not write_overlay(out_dsf, lat, lon, result, log) and result:
+        raise RuntimeError("the grass DSF did not compile")
+    n_poly = int(result[2]["polygons"]) if result else 0
+    log(f"[Grass] Tile {tile_name(lat, lon)}: grass polygons={n_poly:,}; "
+        f"total time={time.time() - t0:.1f}s")
+    return n_poly

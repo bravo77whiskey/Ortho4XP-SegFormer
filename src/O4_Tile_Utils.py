@@ -759,28 +759,45 @@ def _batch_pipelining():
     return os.environ.get("O4_BATCH_PIPELINE", "").strip().lower() not in ("0", "false", "no", "off")
 
 
-def _build_tile_overlays(tile, do_bld, do_veg, link):
-    """Building and/or vegetation overlays of one tile, then link and clear it."""
+def _build_tile_overlays(tile, do_bld, do_veg, link, do_grass=False):
+    """Building, vegetation and/or grass overlays of one tile, then link and clear it."""
     with PROG.scope(PROG.tile_name(tile.lat, tile.lon), None):
-        _build_tile_overlays_tagged(tile, do_bld, do_veg, link)
+        _build_tile_overlays_tagged(tile, do_bld, do_veg, link, do_grass)
 
 
-def _build_tile_overlays_tagged(tile, do_bld, do_veg, link):
+def _build_tile_grass(tile):
+    """The grass step of one tile; True when it finished."""
     lat, lon = tile.lat, tile.lon
     name = FNAMES.short_latlon(lat, lon)
+    UI.lvprint(0, f"\nGrass overlay for {name} :\n--------\n")
     try:
-        if do_bld:
-            UI.lvprint(0, f"\nBuilding overlay for {name} :\n--------\n")
-            PIPELINE.apply_tile_settings(tile, CFGVARS.list_bld_pipeline_vars)
-        if do_veg:
-            UI.lvprint(0, f"\nVegetation overlay for {name} :\n--------\n")
-            PIPELINE.apply_tile_settings(tile, CFGVARS.list_veg_pipeline_vars)
-        errors = PIPELINE.process_overlays_tile(
-            lat, lon, tile.build_dir, do_bld=do_bld, do_veg=do_veg,
-        )
+        PIPELINE.apply_tile_settings(tile, CFGVARS.list_grass_pipeline_vars)
+        with PROG.step(lat, lon, "grass_overlay"):
+            PIPELINE.process_grass_tile(lat, lon, tile.build_dir)
     except Exception as exc:
-        UI.lvprint(0, f"[Overlay] Overlays failed for {name}: {exc}")
-        return
+        UI.lvprint(0, f"[Overlay] Grass overlay failed for {name}: {exc}")
+        return False
+    return not UI.red_flag
+
+
+def _build_tile_overlays_tagged(tile, do_bld, do_veg, link, do_grass=False):
+    lat, lon = tile.lat, tile.lon
+    name = FNAMES.short_latlon(lat, lon)
+    errors = {}
+    if do_bld or do_veg:
+        try:
+            if do_bld:
+                UI.lvprint(0, f"\nBuilding overlay for {name} :\n--------\n")
+                PIPELINE.apply_tile_settings(tile, CFGVARS.list_bld_pipeline_vars)
+            if do_veg:
+                UI.lvprint(0, f"\nVegetation overlay for {name} :\n--------\n")
+                PIPELINE.apply_tile_settings(tile, CFGVARS.list_veg_pipeline_vars)
+            errors = PIPELINE.process_overlays_tile(
+                lat, lon, tile.build_dir, do_bld=do_bld, do_veg=do_veg,
+            )
+        except Exception as exc:
+            UI.lvprint(0, f"[Overlay] Overlays failed for {name}: {exc}")
+            return
     if UI.red_flag:
         return
     if "bld" in errors:
@@ -795,6 +812,14 @@ def _build_tile_overlays_tagged(tile, do_bld, do_veg, link):
             UI.lvprint(0, f"[Overlay] Vegetation overlay failed for {name}: {errors['veg']}")
         if done:
             BSTATE.mark_done(lat, lon, "veg_overlay")
+    # Grass after the overlays: it reuses the vegetation overlay's cached
+    # class maps when they are kept.
+    if do_grass:
+        done = _build_tile_grass(tile)
+        if done:
+            BSTATE.mark_done(lat, lon, "grass_overlay")
+        if UI.red_flag:
+            return
     if link:
         # build_tile() links the tile itself; catch the runs which only
         # refreshed overlays over an already built tile.
@@ -814,11 +839,11 @@ class _TileOverlays:
     def __init__(self):
         self.thread = None
 
-    def start(self, tile, do_bld, do_veg, link):
+    def start(self, tile, do_bld, do_veg, link, do_grass=False):
         self.wait()
         self.thread = threading.Thread(
             target=_build_tile_overlays,
-            args=(copy.copy(tile), do_bld, do_veg, link),
+            args=(copy.copy(tile), do_bld, do_veg, link, do_grass),
             name="tile-overlays",
             daemon=True,
         )
@@ -850,6 +875,7 @@ def build_tile_list(
     tile, list_lat_lon, do_osm, do_mesh, do_mask, do_dsf, do_ovl,
     do_bld_overlay=False, do_veg_overlay=False, override_cfg=False, resume_path=None,
     do_color=False, do_clouds=False, retry=None, tile_steps=None,
+    do_grass_overlay=False,
 ):
     """Build the steps asked for on every tile of the list.
 
@@ -862,7 +888,7 @@ def build_tile_list(
         return _build_tile_list(
             tile, list_lat_lon, do_osm, do_mesh, do_mask, do_dsf, do_ovl,
             do_bld_overlay, do_veg_overlay, override_cfg, resume_path,
-            do_color, do_clouds, retry, tile_steps,
+            do_color, do_clouds, retry, tile_steps, do_grass_overlay,
         )
     finally:
         # However this ended - finished, stopped, or an error nobody caught -
@@ -876,6 +902,7 @@ def _build_tile_list(
     tile, list_lat_lon, do_osm, do_mesh, do_mask, do_dsf, do_ovl,
     do_bld_overlay=False, do_veg_overlay=False, override_cfg=False, resume_path=None,
     do_color=False, do_clouds=False, retry=None, tile_steps=None,
+    do_grass_overlay=False,
 ):
     if UI.is_working:
         return 0
@@ -894,6 +921,7 @@ def _build_tile_list(
         "ovl": bool(do_ovl),
         "bld_overlay": bool(do_bld_overlay),
         "veg_overlay": bool(do_veg_overlay),
+        "grass_overlay": bool(do_grass_overlay),
     }
     BSTATE.begin(
         list_lat_lon,
@@ -936,7 +964,7 @@ def _build_tile_list(
         return _build_tiles(
             tile, list_lat_lon, do_osm, do_mesh, do_mask, do_dsf, do_ovl,
             do_bld_overlay, do_veg_overlay, override_cfg, steps, timer, overlays,
-            do_color, do_clouds,
+            do_color, do_clouds, do_grass_overlay,
         )
     finally:
         tile.__dict__.pop("airport_zone_plan", None)
@@ -946,7 +974,7 @@ def _build_tile_list(
 def _build_tiles(
     tile, list_lat_lon, do_osm, do_mesh, do_mask, do_dsf, do_ovl,
     do_bld_overlay, do_veg_overlay, override_cfg, steps, timer, overlays,
-    do_color=False, do_clouds=False,
+    do_color=False, do_clouds=False, do_grass_overlay=False,
 ):
     k = 0
     for (lat, lon) in list_lat_lon:
@@ -1072,6 +1100,7 @@ def _build_tiles(
                 BSTATE.mark_done(lat, lon, "ovl")
         want_bld = do_bld_overlay and not BSTATE.is_done(lat, lon, "bld_overlay")
         want_veg = do_veg_overlay and not BSTATE.is_done(lat, lon, "veg_overlay")
+        want_grass = do_grass_overlay and not BSTATE.is_done(lat, lon, "grass_overlay")
         # One tile's overlays at a time: wait for the previous tile's, which
         # ran while this tile's steps above were built.
         overlays.wait()
@@ -1079,9 +1108,9 @@ def _build_tiles(
             _end_journal_on_stop()
             UI.exit_message_and_bottom_line()
             return 0
-        if want_bld or want_veg:
+        if want_bld or want_veg or want_grass:
             UI.check_pause()
-            overlays.start(tile, want_bld, want_veg, link=not dsf_ran)
+            overlays.start(tile, want_bld, want_veg, link=not dsf_ran, do_grass=want_grass)
         else:
             if not dsf_ran:
                 SLINK.auto_link_tile(tile)

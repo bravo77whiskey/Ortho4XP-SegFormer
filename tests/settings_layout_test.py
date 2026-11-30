@@ -23,7 +23,7 @@ def test_every_tile_setting_appears_once():
     wanted = (
         CFGVARS.list_vector_vars + CFGVARS.list_mesh_vars + CFGVARS.list_mask_vars
         + CFGVARS.list_dsf_vars + CFGVARS.list_other_vars
-        + CFGVARS.list_bld_vars + CFGVARS.list_veg_vars
+        + CFGVARS.list_bld_vars + CFGVARS.list_veg_vars + CFGVARS.list_grass_vars
     )
     assert sorted(shown) == sorted(wanted)
 

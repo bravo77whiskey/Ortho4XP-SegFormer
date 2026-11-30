@@ -2067,88 +2067,9 @@ def write_generation_status(status_path, payload):
         print(f"[Veg] could not write status file {status_path}: {exc}")
 
 
-# Grass has a scenery pack of its own, beside the trees' one, so it can sit
-# above exclusion zones meant for trees -- and above this overlay's own
-# tile-wide exclusion, which would otherwise remove it.
-GRASS_PACK_NAME = "yOrtho4XP_Grass_Overlays"
-
-
 def _pack_dir_of(dsf_path):
     """<pack>/Earth nav data/<grid>/<tile>.dsf -> <pack>."""
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(dsf_path))))
-
-
-def grass_dsf_path_beside(out_dsf):
-    """The grass DSF for the tile whose tree DSF is out_dsf."""
-    veg_pack = _pack_dir_of(out_dsf)
-    return os.path.join(os.path.dirname(veg_pack), GRASS_PACK_NAME,
-                        os.path.relpath(os.path.abspath(out_dsf), veg_pack))
-
-
-def _remove_grass_overlay(grass_out_dsf, lat, lon):
-    import O4_Grass_Overlay as GRASS
-    try:
-        if os.path.exists(grass_out_dsf):
-            os.remove(grass_out_dsf)
-            print(f"Removed stale grass overlay {grass_out_dsf}")
-    except OSError as exc:
-        print(f"Could not remove stale grass overlay {grass_out_dsf}: {exc}")
-        return  # its forest files stay, so the old DSF still loads
-    GRASS.remove_tile_assets(_pack_dir_of(grass_out_dsf), lat, lon)
-
-
-def write_grass_overlay(grass_out_dsf, lat, lon, grass_result):
-    """Compile the tile's grass DSF, or remove it when there is no grass.
-
-    grass_result is GrassHook.build(0)'s (polygon_def_paths, text, stats).
-    A failed compile drops the tile's grass rather than keeping an old DSF
-    next to forest files the build has already rewritten. True when written.
-    """
-    if not grass_result:
-        _remove_grass_overlay(grass_out_dsf, lat, lon)
-        return False
-    defs, body, _stats = grass_result
-    os.makedirs(os.path.dirname(os.path.abspath(grass_out_dsf)), exist_ok=True)
-    txt_path = grass_out_dsf.replace('.dsf', '_grass.txt')
-    tmp_dsf = grass_out_dsf + '.tmp'
-    lat_i = int(math.floor(lat)); lon_i = int(math.floor(lon))
-    with open(txt_path, 'w') as f:
-        f.write("PROPERTY sim/planet earth\n")
-        f.write("PROPERTY sim/overlay 1\n")
-        f.write(f"PROPERTY sim/west  {lon_i}\n")
-        f.write(f"PROPERTY sim/east  {lon_i + 1}\n")
-        f.write(f"PROPERTY sim/south {lat_i}\n")
-        f.write(f"PROPERTY sim/north {lat_i + 1}\n")
-        f.write("\n")
-        for p in defs:
-            f.write(f"POLYGON_DEF {p}\n")
-        f.write("\n")
-        f.write(body)
-    try:
-        if os.path.exists(tmp_dsf):
-            os.remove(tmp_dsf)
-    except OSError:
-        pass
-    ok = SEGFORMER.compile_dsf(txt_path, tmp_dsf)
-    if ok:
-        problem = validate_compiled_overlay(tmp_dsf)
-        if problem:
-            ok = False
-            print(f"Compiled grass DSF rejected: {problem}")
-    if ok:
-        os.replace(tmp_dsf, grass_out_dsf)
-        print(f"Grass DSF compiled → {grass_out_dsf}")
-        try: os.remove(txt_path)
-        except OSError: pass
-        return True
-    print(f"[Grass] DSFTool failed — text file kept at {txt_path}; no grass for this tile")
-    try:
-        if os.path.exists(tmp_dsf):
-            os.remove(tmp_dsf)
-    except OSError:
-        pass
-    _remove_grass_overlay(grass_out_dsf, lat, lon)
-    return False
 
 
 def _load_custom_scenery_forest_exclusions(custom_scenery_dir, tile_lat, tile_lon,
@@ -2959,16 +2880,15 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         avoid_gfv2=False, gfv2_buffer_m=0.0,
         use_gfv2_asset_proximity=False,
         use_leaf_type_maps=True, leaf_type_cache_dir=None,
-        use_xp_forests=True, grass_settings=None, grass_out_dsf=None,
+        use_xp_forests=True,
         verbose_log=False):
 
     started = time.perf_counter()
 
-    def _print_tile_summary(tree_polygons=0, grass_polygons=0):
+    def _print_tile_summary(tree_polygons=0):
         tile = f"{int(math.floor(lat)):+03d}{int(math.floor(lon)):+04d}"
         print(
             f"[Veg] Tile {tile}: tree polygons={tree_polygons:,}; "
-            f"grass polygons={grass_polygons:,}; "
             f"total generation time={time.perf_counter() - started:.1f}s",
             flush=True,
         )
@@ -3110,26 +3030,6 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         _selection_report, region_label="vegetation masks", include_details=verbose_log
     ):
         print(_line)
-    # Grass around airports (O4_Grass_Overlay) rides along: it collects the
-    # class maps of the textures its airport zones reach as this loop goes,
-    # and its polygons go into a DSF of their own in the grass pack. A grass
-    # failure never costs the trees.
-    if grass_out_dsf is None:
-        grass_out_dsf = grass_dsf_path_beside(out_dsf)
-    grass_pack_dir = _pack_dir_of(grass_out_dsf)
-    grass_hook = None
-    if grass_settings is not None:
-        try:
-            import O4_Grass_Overlay as GRASS
-            grass_hook = GRASS.GrassHook(
-                tex_dir, lat, lon, cache_dir, custom_scenery_dir, grass_pack_dir,
-                dsftool_path, settings=grass_settings,
-            )
-            if not grass_hook.sources:
-                grass_hook = None
-        except Exception as exc:
-            print(f"[Grass] disabled for this tile: {exc!r}")
-            grass_hook = None
     _used_zls = sorted(set(int(STD_RE.match(_f).group(4)) for _f in files))
     _zl_str = f"ZL{_used_zls[0]}" if len(_used_zls) == 1 else f"mixed ZL {_used_zls}"
 
@@ -3661,11 +3561,6 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
                     SEGFORMER.save_tree_support(tree_support_path, tree_support)
                 if tree_prob is not None:
                     SEGFORMER.save_array_atomic(tree_prob_path, tree_prob)
-
-        # Grass reuses this class map instead of inferring again: with caches
-        # off it is deleted once this DDS is done.
-        if grass_hook is not None and grass_hook.wants(fname):
-            grass_hook.take_class_map(fname, veg_map)
 
         # ZL18+ textures: canopy height from the ortho, which decides the trees
         # inside airport boundaries and sizes them everywhere.
@@ -4375,37 +4270,13 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         summary = ", ".join(f"{name}={count}" for name, count in ordered)
         verbose_print(f"Tree types: {summary}")
 
-    # Grass goes to its own DSF in the grass pack, written (or removed) here.
-    grass_result = None
-    if grass_hook is not None:
-        try:
-            grass_result = grass_hook.build(0)
-        except Exception as exc:
-            import traceback
-            traceback.print_exc()
-            print(f"[Grass] failed, writing trees only: {exc!r}")
-        finally:
-            grass_hook.cleanup()
-    try:
-        if not write_grass_overlay(grass_out_dsf, lat, lon, grass_result):
-            grass_result = None
-    except Exception as exc:
-        print(f"[Grass] could not write the grass overlay: {exc!r}")
-        grass_result = None
-    if grass_result:
-        status['grass'] = grass_result[2]
-        status['grass_dsf'] = os.path.abspath(grass_out_dsf)
-    n_grass = int(grass_result[2]['polygons']) if grass_result else 0
-
     def _drop_legacy_grass():
         # Builds before the grass pack existed kept grass in the tree pack;
         # its files go once the tree DSF that referenced them is replaced.
-        veg_pack_dir = _pack_dir_of(out_dsf)
-        if os.path.normcase(veg_pack_dir) == os.path.normcase(grass_pack_dir):
-            return
+        # (Grass is its own step now: O4_Grass_Overlay.run.)
         try:
             import O4_Grass_Overlay as GRASS
-            GRASS.remove_tile_assets(veg_pack_dir, lat, lon)
+            GRASS.remove_tile_assets(_pack_dir_of(out_dsf), lat, lon)
         except Exception:
             pass
 
@@ -4429,7 +4300,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         if status['outcome'] == 'empty':
             _drop_legacy_grass()
         write_generation_status(status_path, status)
-        _print_tile_summary(n_tree, n_grass)
+        _print_tile_summary(n_tree)
         return 0
 
     # ── Write DSF ────────────────────────────────────────────────────────────
@@ -4581,7 +4452,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         f"density={timings['density']:.1f}s"
     )
 
-    _print_tile_summary(n_tree, n_grass)
+    _print_tile_summary(n_tree)
     return len(polygons)
 
 

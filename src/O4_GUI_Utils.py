@@ -92,6 +92,7 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
         "ovl": "Overlays",
         "bld_overlay": "Buildings",
         "veg_overlay": "Vegetation",
+        "grass_overlay": "Grass",
     }
 
     def __init__(self, parent, default_year=None, providers=(), default_provider=""):
@@ -527,7 +528,7 @@ class Ortho4XP_GUI(tk.Tk):
         self.pause_button.pack(side=RIGHT, padx=(0, 6))
 
         # Build steps, numbered as the log numbers them
-        for i in range(7):
+        for i in range(8):
             self.frame_steps.columnconfigure(i, weight=1, uniform="steps")
         ttk.Button(
             self.frame_steps,
@@ -568,10 +569,15 @@ class Ortho4XP_GUI(tk.Tk):
         ).grid(row=0, column=5, padx=(0, 6), sticky=N + S + E + W)
         ttk.Button(
             self.frame_steps,
+            text="Grass overlay",
+            command=self.build_grass_overlay,
+        ).grid(row=0, column=6, padx=(0, 6), sticky=N + S + E + W)
+        ttk.Button(
+            self.frame_steps,
             text="All in one",
             style="Primary.TButton",
             command=self.build_all,
-        ).grid(row=0, column=6, sticky=N + S + E + W)
+        ).grid(row=0, column=7, sticky=N + S + E + W)
         # Session-only choice (deliberately not a config setting): offload
         # SegFormer/YOLO inference to the remote GPU host while it is online.
         self.use_remote_gpu = tk.BooleanVar(value=False)
@@ -723,7 +729,8 @@ class Ortho4XP_GUI(tk.Tk):
                 steps["dsf"], steps["ovl"], steps["bld_overlay"], steps["veg_overlay"],
                 bool(launch.get("override_cfg")), None, steps["color"], steps["clouds"],
             ],
-            kwargs={"retry": {k: set(v) for k, v in targets.items()}},
+            kwargs={"retry": {k: set(v) for k, v in targets.items()},
+                    "do_grass_overlay": steps["grass_overlay"]},
             daemon=True,
         )
         self.working_thread.start()
@@ -1030,6 +1037,22 @@ class Ortho4XP_GUI(tk.Tk):
         tile.read_from_config()
         PIPELINE.apply_tile_settings(tile, CFGVARS.list_bld_pipeline_vars)
         self._start_overlay(tile, do_bld=True, do_veg=False)
+
+    def build_grass_overlay(self):
+        try:
+            tile = self.tile_from_interface()
+            if not tile:
+                return
+        except Exception as e:
+            UI.vprint(1, "Process aborted.\n")
+            _LOGGER.exception(e)
+            return 0
+        # Saved global + per-tile config, as the batch path reads them.
+        tile.read_from_config(use_global=True)
+        tile.read_from_config()
+        PIPELINE.apply_tile_settings(tile, CFGVARS.list_grass_pipeline_vars)
+        self._start_step(tile, "grass_overlay", PIPELINE.process_grass_tile,
+                         tile.lat, tile.lon, tile.build_dir)
 
     def _start_overlay(self, tile, do_bld, do_veg):
         """One overlay of one tile in the background; process_overlays_tile makes it a panel row."""
@@ -2617,6 +2640,7 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         "Extract overlays",
         "Building overlay",
         "Vegetation overlay",
+        "Grass overlay",
         "Override tile configs",
     ]
     # Journal step keys -> the checkbutton that drives them.
@@ -2630,6 +2654,7 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         "ovl": "Extract overlays",
         "bld_overlay": "Building overlay",
         "veg_overlay": "Vegetation overlay",
+        "grass_overlay": "Grass overlay",
     }
 
     canvas_min_x = 900
@@ -3680,7 +3705,7 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         threading.Thread(
             target=TILE.build_tile_list,
             args=args,
-            kwargs={"tile_steps": tile_steps},
+            kwargs={"tile_steps": tile_steps, "do_grass_overlay": steps["grass_overlay"]},
             daemon=True,
         ).start()
         return

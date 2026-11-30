@@ -874,20 +874,21 @@ cfg_tile_vars = {
         "type": bool,
         "default": True,
         "short_name": "grass",
-        "hint": "Plant 3-d grass around every airport in the tile, coloured "
-                "from the ortho underneath. Runs as part of the vegetation "
-                "overlay and goes into the same DSF. Grass grows inside each "
-                "airport's apt.dat boundary (or, without one, a circle out to "
-                "its furthest runway or taxiway point) plus the buffer below, "
-                "never on runways, taxiways, aprons, roads or rail, and in "
-                "desert climates only where the ortho is green.",
+        "hint": "Retired: grass is now the Grass overlay step; tick that step "
+                "to build it. Kept so older config files still load.",
     },
     "grass_airport_buffer_m": {
         "type": float,
         "default": 500.0,
         "short_name": "grass_buf",
         "hint": "How far the grass reaches beyond each airport's boundary, in "
-                "metres.",
+                "metres. The Grass overlay step plants 3-d grass around every "
+                "airport in the tile, coloured from the ortho underneath, into "
+                "its own pack (yOrtho4XP_Grass_Overlays). Grass grows inside "
+                "each airport's apt.dat boundary (or, without one, a circle out "
+                "to its furthest runway or taxiway point) plus this buffer, "
+                "never on runways, taxiways, aprons, roads or rail, and in "
+                "desert climates only where the ortho is green.",
     },
     "grass_full_tile": {
         "type": bool,
@@ -1321,11 +1322,6 @@ list_veg_vars = [
     "veg_texture_density",
     "veg_density_half_res",
     "veg_res_m",
-    "grass_enabled",
-    "grass_airport_buffer_m",
-    "grass_full_tile",
-    "grass_colour_detail_m",
-    "grass_addon_orthos",
     "veg_disable_cache",
     "veg_verbose_log",
     "segformer_patch_size",
@@ -1369,13 +1365,28 @@ list_bld_vars = [
     "bld_vehicle_checkpoint",
 ]
 
-list_overlay_vars = list_veg_vars + list_bld_vars
+# The grass overlay, a build step of its own (O4_Grass_Overlay).
+list_grass_vars = [
+    "grass_airport_buffer_m",
+    "grass_full_tile",
+    "grass_colour_detail_m",
+    "grass_addon_orthos",
+]
+
+# grass_enabled switched grass on inside the vegetation overlay; since grass
+# became its own step, ticking that step is the switch. Kept loadable.
+list_grass_legacy_vars = ["grass_enabled"]
+
+list_overlay_vars = list_veg_vars + list_grass_vars + list_bld_vars
 
 _segformer_vars = ["segformer_patch_size", "segformer_overlap", "segformer_batch_size"]
 
 # What O4_Overlay_Pipeline.apply_tile_settings() copies from a Tile before each
 # overlay step; the GUI single-tile buttons and batch builds share these lists.
 list_veg_pipeline_vars = list_veg_vars + list_veg_legacy_vars
+# Grass infers with SegFormer when the vegetation overlay's cached class maps
+# are not there (veg_disable_cache says whether to look for them).
+list_grass_pipeline_vars = list_grass_vars + _segformer_vars + ["veg_disable_cache"]
 # The terrain material settings decide the relief-from-heights stage that
 # runs after the overlays (O4_Height_Relief).
 _relief_vars = ["terrain_materials", "terrain_materials_relief", "terrain_materials_heights"]
@@ -1388,6 +1399,7 @@ list_tile_vars = (
     + list_dsf_vars
     + list_overlay_vars
     + list_veg_legacy_vars
+    + list_grass_legacy_vars
     + list_other_vars
     + ["default_website", "default_zl", "zone_list"]
 )
@@ -1401,6 +1413,7 @@ list_global_tile_vars = [
         + list_dsf_vars
         + list_overlay_vars
         + list_veg_legacy_vars
+        + list_grass_legacy_vars
         + list_other_vars
     )
     if item not in tile_only_vars
@@ -1491,10 +1504,11 @@ settings_sections = (
                            "veg_simheaven_building_buffer_m", "veg_avoid_simheaven_forests",
                            "veg_simheaven_forest_buffer_m", "veg_exclude_lower_forests",
                            "veg_remove_embedded_trees", "veg_use_simheaven_asset_proximity")),
-        ("Grass", ("grass_enabled", "grass_airport_buffer_m", "grass_full_tile", "grass_colour_detail_m",
-                   "grass_addon_orthos")),
         ("SegFormer", ("segformer_patch_size", "segformer_overlap", "segformer_batch_size")),
         ("Diagnostics", ("veg_disable_cache", "veg_verbose_log")),
+    )),
+    ("Grass overlay", (
+        (None, tuple(list_grass_vars)),
     )),
 )
 

@@ -35,9 +35,11 @@ class BatchPipelineTest(unittest.TestCase):
     TILES = [(10, 20), (10, 21), (10, 22)]
 
     def _run(self, pipelined, overlay_s=0.3, dsf_s=0.05, overlay_errors=None,
-             do_color=False, do_clouds=False, retry=None, tile_steps=None):
+             do_color=False, do_clouds=False, retry=None, tile_steps=None,
+             do_grass=False, grass_error=None, do_bld=True, do_veg=True):
         events = []
         self.overlay_calls = []
+        self.grass_calls = []
         lock = threading.Lock()
         done = set()
         inline = []
@@ -66,7 +68,15 @@ class BatchPipelineTest(unittest.TestCase):
             log("ovl_end", lat, lon)
             return dict(overlay_errors or {"bld": None, "veg": None})
 
+        def grass(lat, lon, build_dir):
+            log("grass", lat, lon)
+            self.grass_calls.append((lat, lon))
+            if grass_error:
+                raise grass_error
+            return True
+
         patches = [
+            mock.patch.object(TILE.PIPELINE, "process_grass_tile", grass),
             mock.patch.object(TILE, "build_tile", build_tile),
             mock.patch.object(TILE, "build_color", build_color),
             mock.patch.object(TILE.PIPELINE, "process_overlays_tile", overlays),
@@ -94,9 +104,9 @@ class BatchPipelineTest(unittest.TestCase):
         self.linked = []
         result = TILE.build_tile_list(
             _Tile(), self.TILES, False, False, False, True, False,
-            do_bld_overlay=True, do_veg_overlay=True,
+            do_bld_overlay=do_bld, do_veg_overlay=do_veg,
             do_color=do_color, do_clouds=do_clouds, retry=retry,
-            tile_steps=tile_steps,
+            tile_steps=tile_steps, do_grass_overlay=do_grass,
         )
         self.inline = inline
         self.fills = fills
@@ -182,6 +192,31 @@ class BatchPipelineTest(unittest.TestCase):
         for lat, lon in self.TILES:
             self.assertNotIn((lat, lon, "bld_overlay"), done)
             self.assertIn((lat, lon, "veg_overlay"), done)
+
+    def test_grass_runs_as_its_own_step_after_the_overlays(self):
+        result, events, done = self._run(pipelined=True, overlay_s=0.01, do_grass=True)
+        self.assertEqual(result, 1)
+        self.assertEqual(self.grass_calls, self.TILES)
+        for tile in self.TILES:
+            self.assertLessEqual(self._at(events, "ovl_end", tile), self._at(events, "grass", tile))
+            self.assertIn((*tile, "grass_overlay"), done)
+
+    def test_grass_alone_runs_no_other_overlay(self):
+        _, _, done = self._run(pipelined=True, overlay_s=0.01, do_grass=True, do_bld=False, do_veg=False)
+        self.assertEqual(self.overlay_calls, [])
+        self.assertEqual(self.grass_calls, self.TILES)
+        self.assertNotIn((10, 20, "veg_overlay"), done)
+
+    def test_a_failed_grass_step_is_not_journalled(self):
+        _, _, done = self._run(pipelined=True, overlay_s=0.01, do_grass=True,
+                               grass_error=RuntimeError("boom"))
+        for lat, lon in self.TILES:
+            self.assertNotIn((lat, lon, "grass_overlay"), done)
+            self.assertIn((lat, lon, "veg_overlay"), done)
+        snap = TILE.PROG.snapshot()["run"]
+        states = {(t["name"], s["key"]): s["state"] for t in snap["tiles"] for s in t["steps"]}
+        self.assertEqual(states[("+10+020", "grass_overlay")], TILE.PROG.FAILED)
+
     def test_colour_steps_run_after_dsf_and_before_the_overlays(self):
         _, events, done = self._run(pipelined=True, do_color=True, do_clouds=True)
         for tile in self.TILES:

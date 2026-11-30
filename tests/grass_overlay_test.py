@@ -372,53 +372,167 @@ class FullTileTest(unittest.TestCase):
 
     def test_class_map_kept_at_grass_resolution(self):
         bbox = GRASS.footprint_bbox(28176 * 8, 54800 * 8, 19)     # ZL19: ~0.27 m/px
-        hook = GRASS.GrassHook.__new__(GRASS.GrassHook)
+        tile = GRASS.GrassTile.__new__(GRASS.GrassTile)
         with tempfile.TemporaryDirectory() as tmp:
-            hook.cache_dir, hook.settings, hook.class_maps = tmp, GRASS.GrassSettings(), {}
-            hook.sources = {"x.png": (bbox, ())}
-            hook.take_class_map("x.png", np.zeros((4096, 4096), np.int8))
-            self.assertEqual(np.load(hook.class_maps["x.png"]).shape, (1024, 1024))
+            tile.cache_dir, tile.settings, tile.class_maps = tmp, GRASS.GrassSettings(), {}
+            tile.sources = {"x.png": (bbox, ())}
+            tile.take_class_map("x.png", np.zeros((4096, 4096), np.int8))
+            self.assertEqual(np.load(tile.class_maps["x.png"]).shape, (1024, 1024))
+
+
+class GrassStepTest(unittest.TestCase):
+    """Grass as a step of its own: class maps, DSF, and leaving trees alone."""
+
+    ZL16 = "34336_26384_BI16.dds"
+    ZL19 = "274688_211072_BI19.dds"
+
+    def _tile(self, tmp, names):
+        tile = GRASS.GrassTile.__new__(GRASS.GrassTile)
+        tile.tex_dir = tile.cache_dir = tmp
+        tile.settings, tile.class_maps, tile.log = GRASS.GrassSettings(), {}, lambda *_a: None
+        tile.sources = {n: (GRASS.footprint_bbox(0, 0, int(n[-6:-4])), ()) for n in names}
+        return tile
+
+    def test_cached_class_maps_are_reused_and_the_rest_inferred(self):
+        from PIL import Image
+        import O4_Landcover_Inference as SEG
+        with tempfile.TemporaryDirectory() as tmp:
+            # The vegetation overlay's cache: ZL16 at full size, ZL19 read at ZL17 scale.
+            np.save(os.path.join(tmp, self.ZL16.replace(".dds", "_veg.npy")), np.full((64, 64), 2, np.int8))
+            Image.fromarray(np.zeros((64, 64, 3), np.uint8)).save(os.path.join(tmp, self.ZL19), "PNG")
+            tile = self._tile(tmp, [self.ZL16, self.ZL19])
+            infer = mock.Mock(return_value=np.full((64, 64), 5, np.int8))
+            with mock.patch.object(SEG, "load_vegetation_model", return_value=("m", "p", "d")), \
+                    mock.patch.object(SEG, "run_inference_downscaled", infer):
+                tile.collect_class_maps(reuse_cache=True)
+            self.assertEqual(infer.call_count, 1)
+            self.assertEqual(infer.call_args.kwargs["factor"], 4)
+            self.assertEqual(sorted(tile.class_maps), sorted([self.ZL16, self.ZL19]))
+            self.assertTrue((np.load(tile.class_maps[self.ZL16]) == 2).all())
+            # With the vegetation cache off, nothing cached is trusted.
+            tile = self._tile(tmp, [self.ZL16])
+            Image.fromarray(np.zeros((64, 64, 3), np.uint8)).save(os.path.join(tmp, self.ZL16), "PNG")
+            with mock.patch.object(SEG, "load_vegetation_model", return_value=("m", "p", "d")), \
+                    mock.patch.object(SEG, "run_inference_downscaled", infer):
+                tile.collect_class_maps(reuse_cache=False)
+            self.assertEqual(infer.call_count, 2)
+            self.assertEqual(infer.call_args.kwargs["factor"], 1)
+
+    def _run(self, tmp, result):
+        import O4_Landcover_Inference as SEG
+        import O4_Vegetation_Overlay as VEG
+        out_dsf = os.path.join(tmp, GRASS.PACK_NAME, "Earth nav data", "+40+000", "+47+008.dsf")
+        sources = {self.ZL16: None} if result is not None else {}
+        compiled = []
+
+        def compile_fixture(src, dst):
+            compiled.append(Path(src).read_text())
+            Path(dst).write_bytes(b"compiled fixture")
+            return True
+
+        tile = mock.Mock(sources=sources)
+        tile.build.return_value = result
+        with mock.patch.object(GRASS, "GrassTile", return_value=tile), \
+                mock.patch.object(SEG, "compile_dsf", side_effect=compile_fixture), \
+                mock.patch.object(VEG, "validate_compiled_overlay", return_value=None):
+            n = GRASS.run(tmp, 47, 8, out_dsf, tmp, tmp, "dsftool", log=lambda *_a: None)
+        return n, out_dsf, compiled, tile
+
+    def test_run_writes_the_grass_dsf_in_its_own_pack(self):
+        body = ("BEGIN_POLYGON 0 255 2\nBEGIN_WINDING\nPOLYGON_POINT 8.0 47.0\nPOLYGON_POINT 8.1 47.0\n"
+                "POLYGON_POINT 8.1 47.1\nEND_WINDING\nEND_POLYGON\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            n, out_dsf, compiled, tile = self._run(tmp, (["grass/+47+008/c00.for"], body * 3, {"polygons": 3}))
+            self.assertEqual(n, 3)
+            self.assertEqual(Path(out_dsf).read_bytes(), b"compiled fixture")
+            self.assertEqual(len(compiled), 1)
+            self.assertNotIn("sim/exclude", compiled[0])
+            tile.collect_class_maps.assert_called_once()
+            tile.cleanup.assert_called_once()
+
+    def test_no_airports_removes_the_old_grass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dsf = os.path.join(tmp, GRASS.PACK_NAME, "Earth nav data", "+40+000", "+47+008.dsf")
+            os.makedirs(os.path.dirname(out_dsf))
+            Path(out_dsf).write_bytes(b"old")
+            n, _, compiled, tile = self._run(tmp, None)
+            self.assertEqual(n, 0)
+            self.assertFalse(os.path.exists(out_dsf))
+            self.assertEqual(compiled, [])
+            tile.collect_class_maps.assert_not_called()
+
+    def test_a_failure_keeps_the_old_grass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dsf = os.path.join(tmp, GRASS.PACK_NAME, "Earth nav data", "+40+000", "+47+008.dsf")
+            os.makedirs(os.path.dirname(out_dsf))
+            Path(out_dsf).write_bytes(b"old")
+            tile = mock.Mock(sources={self.ZL16: None})
+            tile.build.side_effect = RuntimeError("boom")
+            with mock.patch.object(GRASS, "GrassTile", return_value=tile), \
+                    self.assertRaisesRegex(RuntimeError, "boom"):
+                GRASS.run(tmp, 47, 8, out_dsf, tmp, tmp, "dsftool", log=lambda *_a: None)
+            self.assertEqual(Path(out_dsf).read_bytes(), b"old")
+            tile.cleanup.assert_called_once()
 
 
 class PipelineWiringTest(unittest.TestCase):
-    def _code(self, enabled):
-        captured = {}
-
+    def _patches(self, tmp, captured):
         def _capture(code):
-            captured["code"] = code
+            captured.append(code)
             return 0
 
+        return [
+            mock.patch.object(PIPELINE, "grass_airport_buffer_m", 750.0),
+            mock.patch.object(PIPELINE, "_overlay_cache_dir", return_value=tmp),
+            mock.patch.object(PIPELINE, "_check_tile_imagery", return_value=True),
+            mock.patch.object(PIPELINE, "_auto_setup", return_value=True),
+            mock.patch.object(PIPELINE, "_run_venv", side_effect=_capture),
+            mock.patch.object(PIPELINE, "_dsftool_path", return_value=None),
+            mock.patch.object(PIPELINE, "_scenery_paths", return_value=""),
+            mock.patch.object(PIPELINE, "_resolve_remote_host", return_value=""),
+            mock.patch.object(PIPELINE, "_finish_veg_tile_replacement"),
+        ]
+
+    def _code(self, step, disable_cache=False):
+        from contextlib import ExitStack
+        captured = []
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            for patch in self._patches(tmp, captured):
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(PIPELINE, "veg_disable_cache", disable_cache))
+            result = step(10, 20, tmp)
+        return captured[0], result
+
+    def test_grass_settings_reach_the_grass_step(self):
+        code, result = self._code(PIPELINE.process_grass_tile)
+        self.assertTrue(result)
+        self.assertIn("GrassSettings(airport_buffer_m=750.0, full_tile=False, colour_detail_m=8.0, "
+                      "addon_orthos=True)", code)
+        self.assertIn("GRASS.run(", code)
+        self.assertIn("reuse_cache        = True", code)
+        self.assertRegex(code, r"out_dsf            = '[^']*yOrtho4XP_Grass_Overlays[^']*\+10\+020\.dsf'")
+
+    def test_grass_infers_itself_when_the_vegetation_cache_is_off(self):
+        code, _ = self._code(PIPELINE.process_grass_tile, disable_cache=True)
+        self.assertIn("reuse_cache        = False", code)
+
+    def test_the_vegetation_overlay_makes_no_grass(self):
+        code, _ = self._code(PIPELINE.process_veg_tile)
+        self.assertNotIn("Grass", code)
+        self.assertNotIn("grass", code)
+
+    def test_grass_failure_raises(self):
         with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(PIPELINE, "grass_enabled", enabled), \
-                mock.patch.object(PIPELINE, "grass_airport_buffer_m", 750.0), \
                 mock.patch.object(PIPELINE, "_overlay_cache_dir", return_value=tmp), \
                 mock.patch.object(PIPELINE, "_check_tile_imagery", return_value=True), \
                 mock.patch.object(PIPELINE, "_auto_setup", return_value=True), \
-                mock.patch.object(PIPELINE, "_run_venv", side_effect=_capture), \
+                mock.patch.object(PIPELINE, "_run_venv", return_value=1), \
+                mock.patch.object(PIPELINE, "_red_flag_set", return_value=False), \
                 mock.patch.object(PIPELINE, "_dsftool_path", return_value=None), \
                 mock.patch.object(PIPELINE, "_scenery_paths", return_value=""), \
                 mock.patch.object(PIPELINE, "_resolve_remote_host", return_value=""), \
-                mock.patch.object(PIPELINE, "_finish_veg_tile_replacement"):
-            PIPELINE.process_veg_tile(10, 20, tmp)
-        return captured["code"]
-
-    def test_grass_settings_reach_the_overlay(self):
-        code = self._code(True)
-        self.assertIn("GrassSettings(airport_buffer_m=750.0, full_tile=False, colour_detail_m=8.0, "
-                      "addon_orthos=True)", code)
-        self.assertIn("grass_settings   = _grass", code)
-        self.assertRegex(code, r"grass_out_dsf    = '[^']*yOrtho4XP_Grass_Overlays[^']*\+10\+020\.dsf'")
-
-    def test_grass_pack_sits_beside_the_tree_pack(self):
-        import O4_Vegetation_Overlay as VEG
-        veg = os.path.join("X", "yOrtho4XP_Veg_Overlays", "Earth nav data", "+20+120", "+22+120.dsf")
-        self.assertEqual(VEG.grass_dsf_path_beside(veg), os.path.abspath(
-            os.path.join("X", "yOrtho4XP_Grass_Overlays", "Earth nav data", "+20+120", "+22+120.dsf")))
-
-    def test_grass_off_passes_none(self):
-        code = self._code(False)
-        self.assertIn("_grass = None", code)
-        self.assertNotIn("import O4_Grass_Overlay", code)
+                self.assertRaisesRegex(RuntimeError, "Grass overlay subprocess failed"):
+            PIPELINE.process_grass_tile(10, 20, tmp)
 
 
 if __name__ == "__main__":
