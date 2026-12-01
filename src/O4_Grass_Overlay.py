@@ -25,7 +25,9 @@ Where grass grows, per pixel:
 Colour: one k-means palette per tile over a grid of the ortho's Lab (4 m at
 the default colour detail of 8 m), smoothed over grass only; each palette colour is its own .for with its own
 small texture (a shared atlas bled neighbouring colours into the blades at
-coarse mips).  Geometry: 24-blade tufts to 110 m, 10 wider blades to 220 m,
+coarse mips).  Geometry (varied_tufts): five tuft types -- lawn, clover, meadow,
+tussock, seed heads -- in noise-driven patches, built to the triangle count of
+the classic tuft (24 blades to 110 m, 10 wider ones to 220 m) at each level,
 then an empty mesh to 230 m, so the draw-distance edge is a mesh-to-mesh fade;
 the mandatory billboard is fully transparent.
 
@@ -55,6 +57,16 @@ MAX_RING_PTS = 8000                     # same per-winding cap as the vegetation
 MAX_HOLES = 253                         # DSF: a polygon holds at most 254 windings
 TEX_W, TEX_H = 16, 64
 BILLBOARD_TEX = "bb_empty.png"
+# Varied tufts: one texture column per shade of the palette colour, Lab
+# offsets (dL, da, db).  Sun and deep balance each other, so far away (mips
+# average the columns) the grass keeps the ortho's colour; dry blades and
+# seed heads are the palette colour taken DRY_MIX of the way to straw.
+VCOL_W = 16
+SHADES = ((0.0, 0.0, 0.0), (6.0, -1.0, 4.0), (-6.0, -1.5, -1.0), (0.0, 0.0, 0.0))
+STRAW_LAB = (68.0, 4.0, 26.0)
+DRY_MIX = 0.45
+BASE, SUN, DEEP, DRY = range(len(SHADES))
+VTEX_W = VCOL_W * len(SHADES)
 
 # Half-widths (m) per simHeaven network type: the carriageway X-Plane draws
 # plus about a metre -- the vegetation overlay's table for trees.  Untyped
@@ -92,6 +104,7 @@ class GrassSettings:
     sparse_density: float = 0.25        # DSF density of sparse (steppe) grass
     pave_buffer_m: float = 2.0
     addon_orthos: bool = True           # see the photos scenery packs drape over the ortho
+    varied_tufts: bool = True           # several tuft types in patches (False: the classic tuft)
     workers: int = 0                    # 0 = max(2, min(8, cores - 4))
 
     @property
@@ -126,7 +139,11 @@ class GrassSettings:
 @dataclass
 class Geometry:
     """Detail levels: (far_m, blades, segments, width_scale); a 0-blade level
-    is an empty mesh."""
+    is an empty mesh.  The distances are the grass's LOD and stay fixed.
+
+    varied: several tuft types (see TUFT_TYPES) in noise-driven patches, built
+    to the triangle count the classic tuft has at each level; classic: one
+    24-blade tuft in three sizes."""
     tiers: list = field(default_factory=lambda: [(110.0, 24, 3, 1.0), (220.0, 10, 2, 2.2), (230.0, 0, 1, 1.0)])
     contrast: list = field(default_factory=lambda: [1.0, 0.6, 0.0])
     wind: list = field(default_factory=lambda: [1.0, 1.0, 0.0])
@@ -134,6 +151,7 @@ class Geometry:
     height: list = field(default_factory=lambda: [1.0, 1.0, 1.0])
     spacing: float = 1.0
     shadows: bool = False
+    varied: bool = True
 
 
 # ── projection ───────────────────────────────────────────────────────────────
@@ -415,20 +433,37 @@ def zone_box(a, buffer_m):
 
 
 # ── X-Plane 12 forest files ──────────────────────────────────────────────────
-def build_texture(lab_colour, path):
-    """Opaque root->tip ramp centred on one palette colour (row 0 = tip)."""
+def build_texture(lab_colour, path, varied=False):
+    """Opaque root->tip ramp centred on one palette colour (row 0 = tip).
+    varied: VTEX_W wide, one column per SHADES entry, each shaded across its
+    width like a blade folded along its midrib."""
     L, a, b = lab_colour
-    yy, xx = np.mgrid[0:TEX_H, 0:TEX_W].astype(np.float32)
+    if not varied:
+        yy, xx = np.mgrid[0:TEX_H, 0:TEX_W].astype(np.float32)
+        up = 1.0 - yy / (TEX_H - 1)
+        side = xx / (TEX_W - 1) * 2 - 1
+        lab = np.stack([L - 7 + 14 * up + 4 * side, a + 0.75 - 1.5 * up, b - 1.5 + 3 * up], -1)
+        Image.fromarray(lab2rgb(lab.reshape(-1, 3)).reshape(TEX_H, TEX_W, 3), "RGB").save(path)
+        return
+    yy, xx = np.mgrid[0:TEX_H, 0:VTEX_W].astype(np.float32)
     up = 1.0 - yy / (TEX_H - 1)
-    side = xx / (TEX_W - 1) * 2 - 1
-    lab = np.stack([L - 7 + 14 * up + 4 * side, a + 0.75 - 1.5 * up, b - 1.5 + 3 * up], -1)
-    Image.fromarray(lab2rgb(lab.reshape(-1, 3)).reshape(TEX_H, TEX_W, 3), "RGB").save(path)
+    col = (xx // VCOL_W).astype(np.int32)
+    across = ((xx % VCOL_W) - (VCOL_W - 1) / 2) / ((VCOL_W - 1) / 2)    # -1 .. 1 across a column
+    shade = np.asarray(SHADES, np.float32)[col]
+    dry = (col == DRY)[..., None] * DRY_MIX * (np.asarray(STRAW_LAB, np.float32) - np.float32([L, a, b]))
+    shade = shade + dry
+    fold = 3.0 * np.tanh(2.5 * across) + 1.5 * np.exp(-(across / 0.18) ** 2)
+    lab = np.stack([L + shade[..., 0] - 9 + 18 * up + fold,
+                    a + shade[..., 1] + 0.75 - 1.5 * up,
+                    b + shade[..., 2] - 1.5 + 3 * up], -1)
+    Image.fromarray(lab2rgb(lab.reshape(-1, 3)).reshape(TEX_H, VTEX_W, 3), "RGB").save(path)
 
 
-def write_empty_billboard(gdir):
+def write_empty_billboard(gdir, varied=False):
     """X-Plane ends every tree on a billboard; a camera-facing card with the
     blade texture lit brighter than the blades (a whitish band at the edge)."""
-    Image.fromarray(np.zeros((TEX_H, TEX_W, 4), np.uint8), "RGBA").save(os.path.join(gdir, BILLBOARD_TEX))
+    w = VTEX_W if varied else TEX_W
+    Image.fromarray(np.zeros((TEX_H, w, 4), np.uint8), "RGBA").save(os.path.join(gdir, BILLBOARD_TEX))
 
 
 def _cell_uv(fx, fy):
@@ -482,6 +517,8 @@ def write_for(path, tex_name, k, geo=None):
     """One palette colour's forest: up-facing normals (lit like the ground),
     matte, no shadows, empty last mesh, transparent billboard."""
     geo = geo or Geometry()
+    if geo.varied:
+        return _write_varied_for(path, tex_name, k, geo)
     variants = [("a", 0.35, 34), ("b", 0.50, 33), ("c", 0.70, 33)]
     out = ["A", "1200", "FOREST", "",
            "SHADER_2D", f"\tTEXTURE {BILLBOARD_TEX}", "\tSUPER_ROUGHNESS 1.0", "",
@@ -508,6 +545,258 @@ def write_for(path, tex_name, k, geo=None):
         out.append(f"TREE\t0\t0\t{TEX_W}\t{TEX_H}\t{TEX_W // 2}\t{freq}\t{height}\t{height}\t1\t0\tgrass0_{name}")
         for ti in range(len(geo.tiers)):
             out.append(f"MESH_3D\tg0_{name}{ti}")
+    out += ["", "SKIP_SURFACE water", ""]
+    with open(path, "w", newline="\n") as f:
+        f.write("\n".join(out))
+
+
+# ── varied tufts ─────────────────────────────────────────────────────────────
+# Each tuft type is built at every detail level to the triangle count the
+# classic tuft has there (curved blades first, then cheaper ones to fill), so
+# a tuft costs what it did while holding about three times the blades.
+@dataclass(frozen=True)
+class TuftType:
+    name: str
+    height: float               # m: the TREE min height, which the mesh is modelled at
+    crowns: int                 # sub-clumps the blades grow from
+    reach: float                # crowns scattered within this radius (m)
+    spread: float               # blades scattered round their crown (m, sigma)
+    h: tuple                    # blade height range, fraction of the tuft height
+    lean: tuple                 # how far the tip leans out, fraction of the blade height
+    droop: tuple                # how far the tip bends back down
+    w: tuple                    # blade half-width range (m)
+    shades: tuple               # chance of each SHADES column
+    near: tuple                 # ((count, segments), ...); count None fills the triangle budget
+    far: tuple
+    radial: bool = False        # blades lean away from their crown (a fountain)
+    stalks: tuple = (0, 0)      # seed stalks at the near / far level
+    leaves: tuple = (0, 0)      # broad rosette leaves (clover, plantain) near / far
+
+
+TUFT_TYPES = (
+    # Mown sward: short, nearly upright blades spread as a carpet.
+    TuftType("lawn", 0.36, 7, 0.38, 0.07, (0.45, 0.85), (0.03, 0.30), (0.0, 0.08), (0.0045, 0.008),
+             (0.46, 0.25, 0.25, 0.04), ((6, 2), (None, 1)), ((None, 1),)),
+    # Lawn with low broad-leaved weeds in it.
+    TuftType("clover", 0.34, 5, 0.35, 0.06, (0.40, 0.80), (0.05, 0.30), (0.0, 0.10), (0.005, 0.009),
+             (0.46, 0.25, 0.25, 0.04), ((4, 2), (None, 1)), ((None, 1),), leaves=(12, 6)),
+    # Uncut grass: a few clumps of long arching blades and the odd seed head.
+    TuftType("meadow", 0.52, 3, 0.30, 0.06, (0.55, 1.0), (0.15, 0.45), (0.05, 0.35), (0.006, 0.011),
+             (0.43, 0.25, 0.26, 0.06), ((8, 3), (15, 2), (None, 1)), ((None, 1),), radial=True,
+             stalks=(2, 1)),
+    # Tussock: one dense crown, blades fountaining out, some of them dry.
+    TuftType("tussock", 0.50, 1, 0.0, 0.04, (0.50, 1.0), (0.30, 0.70), (0.15, 0.45), (0.005, 0.009),
+             (0.35, 0.25, 0.28, 0.12), ((10, 3), (15, 2), (None, 1)), ((None, 1),), radial=True),
+    # Tall grass gone to seed.
+    TuftType("seedy", 0.68, 2, 0.25, 0.06, (0.50, 0.95), (0.10, 0.35), (0.05, 0.30), (0.005, 0.009),
+             (0.38, 0.28, 0.22, 0.12), ((10, 3), (8, 2), (None, 1)), ((None, 1),), radial=True,
+             stalks=(5, 3)),
+)
+
+# Patches of grass (X-Plane picks a group by Perlin noise, CHOICE_PARAMS):
+# (name, percent, ((type, percent), ...)).
+TUFT_GROUPS = (
+    ("mown", 45, (("lawn", 60), ("clover", 20), ("tussock", 20))),
+    ("mixed", 35, (("lawn", 30), ("meadow", 40), ("tussock", 20), ("clover", 10))),
+    ("long", 20, (("meadow", 40), ("seedy", 35), ("tussock", 25))),
+)
+# (amplitude, wavelength m) pairs, in the order X-Plane's own forests write them.
+CHOICE_PARAMS = "0.6 28\t0.4 7\t0 0\t0 0"
+HEIGHT_RANGE = 1.3              # each tuft is scaled by a random 1 .. 1.3 (TREE min .. max)
+
+
+def _vcell_uv(col, fx, fy):
+    """UV in shade column col: fx across the blade (0..1), fy root (0) to tip (1)."""
+    return (col * VCOL_W + 2 + fx * (VCOL_W - 4)) / VTEX_W, 1 - (2 + (1 - fy) * (TEX_H - 4)) / TEX_H
+
+
+class _Mesh:
+    def __init__(self):
+        self.verts, self.tris = [], []
+
+    def vert(self, x, y, z, uv, wgt):
+        self.verts.append((x, y, z, uv[0], uv[1], wgt))
+        return len(self.verts) - 1
+
+    def indices(self):
+        if len(self.verts) == 3 and self.verts[0] == self.verts[1] == self.verts[2]:
+            return [0, 1, 2]                # the empty mesh
+        idx = []
+        for a, b, c in self.tris:           # both windings: the 3-d shader culls back faces
+            idx += [a, b, c, a, c, b]
+        return idx
+
+
+def _blade_cost(segs):
+    return 2 * segs - 1                     # quads below a pointed tip
+
+
+def _blade(m, x0, z0, ang, h, w, lean, droop, segs, twist, col, phase, contrast, wind=1.0):
+    """A tapered blade leaning out along ang, flat face across its bend,
+    shaded across its width.  Returns the tip."""
+    lx, lz = math.cos(ang), math.sin(ang)
+    fa = ang + math.pi / 2 + twist
+    dx, dz = math.cos(fa) * w, math.sin(fa) * w
+    lo, hi = 0.5 - 0.5 * contrast, 0.5 + 0.5 * contrast
+    rows, tip = [], None
+    for s in range(segs + 1):
+        f = s / segs
+        cx, cz = x0 + lx * lean * f * f, z0 + lz * lean * f * f
+        cy = h * f * (1 - droop * f)
+        fy = 0.5 + (f - 0.5) * contrast
+        wgt = (f * f * wind, 0.5 * f * wind, phase)
+        if s < segs:
+            t = math.sqrt(1 - f ** 3)       # nearly parallel-sided, tapering near the tip
+            rows.append((m.vert(cx - dx * t, cy, cz - dz * t, _vcell_uv(col, lo, fy), wgt),
+                         m.vert(cx + dx * t, cy, cz + dz * t, _vcell_uv(col, hi, fy), wgt)))
+        else:
+            tip = (cx, cy, cz)
+            t_i = m.vert(cx, cy, cz, _vcell_uv(col, 0.5, fy), wgt)
+    for s in range(segs - 1):
+        (a, b), (c, d) = rows[s], rows[s + 1]
+        m.tris += [(a, c, b), (b, c, d)]
+    a, b = rows[-1]
+    m.tris.append((a, t_i, b))
+    return tip
+
+
+def _seed_head(m, tip, ang, size, phase, contrast, wind=1.0):
+    """A narrow spikelet standing on a stalk's tip: two triangles."""
+    x, y, z = tip
+    lx, lz = math.cos(ang), math.sin(ang)
+    px, pz = -lz * size * 0.06, lx * size * 0.06
+    lo, hi = 0.5 - 0.5 * contrast, 0.5 + 0.5 * contrast
+    wgt = (wind, 0.5 * wind, phase)
+    bot = m.vert(x, y, z, _vcell_uv(DRY, 0.5, 0.55), wgt)
+    mx, my, mz = x + lx * size * 0.08, y + size * 0.45, z + lz * size * 0.08
+    left = m.vert(mx - px, my, mz - pz, _vcell_uv(DRY, lo, 0.75), wgt)
+    right = m.vert(mx + px, my, mz + pz, _vcell_uv(DRY, hi, 0.75), wgt)
+    top = m.vert(x + lx * size * 0.2, y + size, z + lz * size * 0.2, _vcell_uv(DRY, 0.5, 0.95), wgt)
+    m.tris += [(bot, left, top), (bot, top, right)]
+
+
+def _leaf(m, x0, z0, ang, length, width, lift, phase, contrast):
+    """A broad leaf lying almost flat, folded down from its midrib: two triangles."""
+    lx, lz = math.cos(ang), math.sin(ang)
+    px, pz = -lz * width / 2, lx * width / 2
+    lo, hi = 0.5 - 0.5 * contrast, 0.5 + 0.5 * contrast
+    ym = 0.012 + length * lift
+    mx, mz = x0 + lx * length * 0.5, z0 + lz * length * 0.5
+    base = m.vert(x0, 0.012, z0, _vcell_uv(DEEP, 0.5, 0.2), (0.0, 0.0, phase))
+    left = m.vert(mx - px, ym - 0.2 * width, mz - pz, _vcell_uv(DEEP, lo, 0.5), (0.05, 0.2, phase))
+    right = m.vert(mx + px, ym - 0.2 * width, mz + pz, _vcell_uv(DEEP, hi, 0.5), (0.05, 0.2, phase))
+    tip = m.vert(x0 + lx * length, ym * 0.7, z0 + lz * length, _vcell_uv(DEEP, 0.5, 0.8),
+                 (0.1, 0.3, phase))
+    m.tris += [(base, left, tip), (base, tip, right)]
+
+
+def _varied_tuft(tt, seed, level, budget, width_scale, contrast):
+    """One tuft type's mesh at one detail level (0 = near), at most budget
+    triangles a side.  The crowns depend only on the seed, so every level of
+    a tuft stands in the same place."""
+    m = _Mesh()
+    if budget <= 0:                         # empty mesh: one zero-area triangle
+        uv = _vcell_uv(BASE, 0.5, 0.5)
+        m.verts = [(0.0, 0.0, 0.0, uv[0], uv[1], (0.0, 0.0, 0.0))] * 3
+        m.tris = [(0, 1, 2)]
+        return m
+    crng = np.random.default_rng(seed)
+    crowns = []
+    for _ in range(tt.crowns):
+        r, a = tt.reach * math.sqrt(crng.uniform()), crng.uniform(0, 2 * math.pi)
+        crowns.append((r * math.cos(a), r * math.sin(a)))
+    rng = np.random.default_rng(seed * 7 + level + 1)
+    shades = np.asarray(tt.shades, np.float64) / sum(tt.shades)
+    H = tt.height
+    near = level == 0
+    used = 0
+
+    def spot():
+        cx, cz = crowns[rng.integers(len(crowns))]
+        ox, oz = rng.normal(0, tt.spread, 2)
+        x, z = cx + ox, cz + oz
+        if tt.radial and math.hypot(ox, oz) > 1e-3:
+            ang = math.atan2(oz, ox) + rng.normal(0, 0.35)
+        else:
+            ang = rng.uniform(0, 2 * math.pi)
+        return x, z, ang
+
+    # Broad leaves: rosettes of six round the first crowns.
+    n_leaves = tt.leaves[0 if near else 1]
+    for i in range(n_leaves):
+        if used + 2 > budget:
+            break
+        cx, cz = crowns[(i // 6) % len(crowns)]
+        a = (i % 6) / 6 * 2 * math.pi + rng.uniform(-0.3, 0.3)
+        _leaf(m, cx, cz, a, rng.uniform(0.045, 0.08), rng.uniform(0.035, 0.05) * (1 if near else 1.4),
+              rng.uniform(0.1, 0.35), rng.uniform(), contrast)
+        used += 2
+    # Seed stalks: a thin straw-coloured stem and its head.
+    n_stalks = tt.stalks[0 if near else 1]
+    stalk_segs = 2 if near else 1
+    for _ in range(n_stalks):
+        if used + _blade_cost(stalk_segs) + 2 > budget:
+            break
+        x, z, ang = spot()
+        h = H * rng.uniform(0.75, 0.95)
+        phase = rng.uniform()
+        tip = _blade(m, x, z, ang, h, 0.0022 * (1 if near else 1.6), h * rng.uniform(0.05, 0.2), 0.03,
+                     stalk_segs, 0.0, DRY, phase, contrast)
+        _seed_head(m, tip, ang, H * rng.uniform(0.12, 0.18), phase, contrast)
+        used += _blade_cost(stalk_segs) + 2
+    # Blades, curved ones first; the last group fills what is left.
+    for count, segs in (tt.near if near else tt.far):
+        cost = _blade_cost(segs)
+        n = (budget - used) // cost if count is None else count
+        for _ in range(n):
+            if used + cost > budget:
+                break
+            x, z, ang = spot()
+            h = H * rng.uniform(*tt.h)
+            if near and segs == 1:          # the short growth under the long blades
+                h *= 0.7
+            lean = h * rng.uniform(*tt.lean)
+            col = int(rng.choice(len(SHADES), p=shades))
+            _blade(m, x, z, ang, h, rng.uniform(*tt.w) * width_scale, lean, rng.uniform(*tt.droop),
+                   segs, rng.normal(0, 0.4), col, rng.uniform(), contrast)
+            used += cost
+    return m
+
+
+def _write_varied_for(path, tex_name, k, geo):
+    types = {tt.name: tt for tt in TUFT_TYPES}
+    out = ["A", "1200", "FOREST", "",
+           "SHADER_2D", f"\tTEXTURE {BILLBOARD_TEX}", "\tSUPER_ROUGHNESS 1.0", "",
+           "SHADER_3D", f"\tTEXTURE {tex_name}", "\tSUPER_ROUGHNESS 1.0", "",
+           f"LOD\t{geo.tiers[-1][0]:g}", f"SCALE_X\t{VTEX_W}", f"SCALE_Y\t{TEX_H}",
+           f"SPACING\t{geo.spacing:g} {geo.spacing:g}",
+           f"RANDOM\t{geo.spacing * 0.5:g} {geo.spacing * 0.5:g}",
+           f"CHOICE_PARAMS {CHOICE_PARAMS}", ""]
+    flag = "" if geo.shadows else "\tNO_SHADOW"
+    for vi, tt in enumerate(TUFT_TYPES):
+        near = 0.0
+        for ti, (far, blades, segs, wscale) in enumerate(geo.tiers):
+            m = _varied_tuft(tt, 1000 * k + vi, ti, blades * _blade_cost(segs) if blades else 0,
+                             wscale, geo.contrast[ti])
+            idx = m.indices()
+            wind = geo.wind[ti]
+            out.append(f"MESH\t{tt.name}{ti}\t{near:g}\t{far:g}\t{len(m.verts)}\t{len(idx)}"
+                       f"\t{1.0 * wind:g}\t{0.15 * wind:g}\t10.0{flag}")
+            for x, y, z, u, v, (w1, w2, w3) in m.verts:
+                out.append(f"VERTEX\t{x:.4f} {y:.4f} {z:.4f}\t0 1 0\t{u:.5f} {v:.5f}\t{w1:.3f} {w2:.3f} {w3:.3f}")
+            for i in range(0, len(idx), 10):
+                out.append("IDX\t" + " ".join(map(str, idx[i:i + 10])))
+            near = far
+    out.append("")
+    for gname, gpct, members in TUFT_GROUPS:
+        out.append(f"GROUP\t0\t{gpct}")
+        for tname, pct in members:
+            tt = types[tname]
+            hi = tt.height * HEIGHT_RANGE
+            out.append(f"\tTREE\t0\t0\t{VTEX_W}\t{TEX_H}\t{VTEX_W // 2}\t{pct}\t{tt.height:g}\t{hi:.3f}"
+                       f"\t1\t0\t{gname}_{tname}")
+            for ti in range(len(geo.tiers)):
+                out.append(f"\tMESH_3D\t{tt.name}{ti}")
     out += ["", "SKIP_SURFACE water", ""]
     with open(path, "w", newline="\n") as f:
         f.write("\n".join(out))
@@ -929,11 +1218,11 @@ class GrassTile:
         remove_tile_assets(self.pack_dir, self.lat, self.lon)
         gdir = os.path.join(self.pack_dir, "grass", name)
         os.makedirs(gdir, exist_ok=True)
-        write_empty_billboard(gdir)
-        geo = Geometry()
+        geo = Geometry(varied=s.varied_tufts)
+        write_empty_billboard(gdir, geo.varied)
         defs = []
         for i in range(k):
-            build_texture(centres[i], os.path.join(gdir, f"c{i:02d}.png"))
+            build_texture(centres[i], os.path.join(gdir, f"c{i:02d}.png"), geo.varied)
             write_for(os.path.join(gdir, f"c{i:02d}.for"), f"c{i:02d}.png", i, geo)
             defs.append(f"grass/{name}/c{i:02d}.for")
         stats = dict(textures=len(results), polygons=sum(p["n_poly"] for p in parts),

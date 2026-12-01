@@ -292,7 +292,7 @@ class ForestFileTest(unittest.TestCase):
     def test_x_plane_12_forest_with_empty_last_mesh(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "c00.for")
-            GRASS.write_for(path, "c00.png", 0)
+            GRASS.write_for(path, "c00.png", 0, GRASS.Geometry(varied=False))
             lines = open(path).read().splitlines()
         self.assertEqual(lines[:3], ["A", "1200", "FOREST"])
         self.assertIn(f"\tTEXTURE {GRASS.BILLBOARD_TEX}", lines)
@@ -303,6 +303,70 @@ class ForestFileTest(unittest.TestCase):
         self.assertTrue(all(m[4] == "3" and m[5] == "3" for m in last))   # one zero-area triangle
         self.assertTrue(all(l.split("\t")[2] == "0 1 0" for l in lines if l.startswith("VERTEX")))
         self.assertEqual(sum(l.startswith("MESH_3D") for l in lines), 9)
+
+    def test_varied_tufts_cost_no_more_than_the_classic_tuft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            classic, varied = os.path.join(tmp, "c.for"), os.path.join(tmp, "v.for")
+            GRASS.write_for(classic, "c00.png", 5, GRASS.Geometry(varied=False))
+            GRASS.write_for(varied, "c00.png", 5)
+            c_lines = open(classic).read().splitlines()
+            v_lines = open(varied).read().splitlines()
+
+        def meshes(lines):
+            out = {}
+            for i, l in enumerate(lines):
+                if l.startswith("MESH\t"):
+                    m = l.split("\t")
+                    nv, ni = int(m[4]), int(m[5])
+                    body = lines[i + 1:i + 1 + nv + (ni + 9) // 10]
+                    idx = [int(x) for b in body if b.startswith("IDX") for x in b.split("\t")[1].split()]
+                    self.assertEqual(sum(b.startswith("VERTEX") for b in body), nv)
+                    self.assertEqual(len(idx), ni)
+                    self.assertTrue(all(0 <= x < nv for x in idx))
+                    out[m[1]] = (float(m[2]), float(m[3]), ni // 3)
+            return out
+
+        cm, vm = meshes(c_lines), meshes(v_lines)
+        # Same detail-level distances (the LOD stays), never more triangles.
+        levels = sorted({(near, far) for near, far, _ in cm.values()})
+        self.assertEqual(levels, sorted({(near, far) for near, far, _ in vm.values()}))
+        for near, far in levels:
+            c_tris = max(t for n, f, t in cm.values() if (n, f) == (near, far))
+            v_tris = [t for n, f, t in vm.values() if (n, f) == (near, far)]
+            self.assertTrue(all(t <= max(c_tris, 2) for t in v_tris), (near, far, c_tris, v_tris))
+        self.assertIn("LOD\t230", v_lines)
+        self.assertTrue(all(l.split("\t")[2] == "0 1 0" for l in v_lines if l.startswith("VERTEX")))
+        self.assertEqual(len(vm), 3 * len(GRASS.TUFT_TYPES))
+        # Groups and the trees in each add up to 100 %, every tree has all its levels.
+        groups, trees, n_3d = [], [], 0
+        for l in v_lines:
+            f = l.strip().split("\t")
+            if f[0] == "GROUP":
+                groups.append(int(f[2]))
+                trees.append([])
+            elif f[0] == "TREE":
+                trees[-1].append(int(f[6]))
+                self.assertLess(float(f[7]), float(f[8]))      # a height range: tufts vary in size
+            elif f[0] == "MESH_3D":
+                self.assertIn(f[1], vm)
+                n_3d += 1
+        self.assertEqual(sum(groups), 100)
+        self.assertTrue(all(sum(t) == 100 for t in trees))
+        self.assertEqual(n_3d, 3 * sum(len(t) for t in trees))
+        self.assertTrue(any(l.startswith("CHOICE_PARAMS") for l in v_lines))
+
+    def test_varied_texture_has_a_column_per_shade(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "c00.png")
+            GRASS.build_texture((55.0, -20.0, 30.0), path, varied=True)
+            img = Image.open(path)
+            self.assertEqual(img.mode, "RGB")                  # never palette mode
+            self.assertEqual(img.size, (GRASS.VTEX_W, GRASS.TEX_H))
+            a = np.asarray(img).astype(float)
+        mid = a[:, :, 1].mean(0).reshape(len(GRASS.SHADES), -1).mean(1)
+        self.assertGreater(mid[GRASS.SUN], mid[GRASS.BASE])
+        self.assertLess(mid[GRASS.DEEP], mid[GRASS.BASE])
 
 
 class FullTileTest(unittest.TestCase):
@@ -507,7 +571,7 @@ class PipelineWiringTest(unittest.TestCase):
         code, result = self._code(PIPELINE.process_grass_tile)
         self.assertTrue(result)
         self.assertIn("GrassSettings(airport_buffer_m=750.0, full_tile=False, colour_detail_m=8.0, "
-                      "addon_orthos=True)", code)
+                      "addon_orthos=True, varied_tufts=True)", code)
         self.assertIn("GRASS.run(", code)
         self.assertIn("reuse_cache        = True", code)
         self.assertRegex(code, r"out_dsf            = '[^']*yOrtho4XP_Grass_Overlays[^']*\+10\+020\.dsf'")

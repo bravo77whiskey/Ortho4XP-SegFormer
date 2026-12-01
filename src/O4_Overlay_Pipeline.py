@@ -394,6 +394,7 @@ grass_airport_buffer_m = 500.0
 grass_full_tile   = False   # grass over the whole tile, not just around airports
 grass_colour_detail_m = 8.0  # smallest grass colour patch kept apart from its neighbours
 grass_addon_orthos = True   # grass reads the photos scenery packs drape over the ortho
+grass_varied_tufts = True   # several tuft types in patches (False: the classic tuft)
 
 bld_spacing_m     = 0.0
 bld_close_m       = 30.0
@@ -1125,7 +1126,8 @@ def process_grass_tile(lat, lon, build_dir):
         f"airport_buffer_m={float(grass_airport_buffer_m)!r}, "
         f"full_tile={bool(grass_full_tile)!r}, "
         f"colour_detail_m={float(grass_colour_detail_m)!r}, "
-        f"addon_orthos={bool(grass_addon_orthos)!r}),\n"
+        f"addon_orthos={bool(grass_addon_orthos)!r}, "
+        f"varied_tufts={bool(grass_varied_tufts)!r}),\n"
         f"    reuse_cache        = {not veg_disable_cache!r},\n"
         f")\n"
     )
