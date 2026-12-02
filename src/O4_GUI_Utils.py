@@ -2710,6 +2710,12 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         )
         self.latlon_entry.grid(row=row, column=0, padx=5, pady=2, sticky=N + S)
         row += 1
+        ttk.Button(
+            self.frame_left,
+            text="Select All Tiles",
+            command=self.select_all_tiles,
+        ).grid(row=row, column=0, padx=5, pady=2, sticky=N + S + E + W)
+        row += 1
         # Trash
         tk.Label(
             self.frame_left,
@@ -2800,7 +2806,9 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
             self.frame_left,
             text="B2-click+hold: Move map\n" + \
                  "B1-double-click: Select active\n" + \
-                 "Shift+B1: Select multiple tiles\nCtrl+B1: Link in Custom Scenery\n" + \
+                 "Shift+B1: Select multiple tiles\n" + \
+                 "Select All Tiles twice: clear selection\n" + \
+                 "Ctrl+B1: Link in Custom Scenery\n" + \
                  "O: Link overlays in Custom Scenery",
             font=THEME.SMALL_FONT,
             **THEME.muted_label_options(),
@@ -3499,6 +3507,22 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
             self.canvas.delete(self.dico_tiles_todo[(lat, lon)])
             self.dico_tiles_todo.pop((lat, lon), None)
         return
+
+    def select_all_tiles(self) -> None:
+        """Select every built tile; if they all are already, clear the selection."""
+        built = set(self.dico_tiles_done)
+        if not built:
+            UI.vprint(1, "No built tiles to select in this folder.")
+            return
+        if built <= set(self.dico_tiles_todo):
+            for item in self.dico_tiles_todo.values():
+                self.canvas.delete(item)
+            self.dico_tiles_todo.clear()
+            UI.vprint(1, "Tile selection cleared.")
+            return
+        for (lat, lon) in sorted(built):
+            self.mark_tile_todo(lat, lon)
+        UI.vprint(1, f"Selected all {len(built)} built tiles.")
 
     def restore_veg_scenery(self):
         """Put back the source scenery this tool edited, for the selected tiles.
