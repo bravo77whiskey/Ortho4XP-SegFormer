@@ -355,7 +355,7 @@ class ForestFileTest(unittest.TestCase):
         self.assertEqual(n_3d, 3 * sum(len(t) for t in trees))
         self.assertTrue(any(l.startswith("CHOICE_PARAMS") for l in v_lines))
 
-    def test_varied_texture_has_a_column_per_shade(self):
+    def test_varied_texture_is_one_shade_folded_across_the_blade(self):
         from PIL import Image
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "c00.png")
@@ -364,9 +364,12 @@ class ForestFileTest(unittest.TestCase):
             self.assertEqual(img.mode, "RGB")                  # never palette mode
             self.assertEqual(img.size, (GRASS.VTEX_W, GRASS.TEX_H))
             a = np.asarray(img).astype(float)
-        mid = a[:, :, 1].mean(0).reshape(len(GRASS.SHADES), -1).mean(1)
-        self.assertGreater(mid[GRASS.SUN], mid[GRASS.BASE])
-        self.assertLess(mid[GRASS.DEEP], mid[GRASS.BASE])
+        half = GRASS.VTEX_W // 2
+        self.assertGreater(a[:, half:].mean(), a[:, :half].mean())     # one half lit, one shaded
+        self.assertGreater(a[0].mean(), a[-1].mean())                   # tip lighter than root
+        # One colour: no column of the texture strays from the rest.
+        cols = a.mean(0).mean(1)
+        self.assertLess(np.abs(cols - cols.mean()).max(), 12)
 
 
 class FullTileTest(unittest.TestCase):
