@@ -922,6 +922,16 @@ cfg_tile_vars = {
                 "single 24-blade tuft. Takes effect when the Grass overlay "
                 "step runs again.",
     },
+    "grass_two_sided_blades": {
+        "type": bool,
+        "default": False,
+        "short_name": "grass_2sided",
+        "hint": "Write every grass blade triangle twice, once facing each way. "
+                "X-Plane already draws both sides of a one-sided blade, so this "
+                "doubles the grass triangles for a slightly different look "
+                "(at RCKH: 55 fps two-sided, 59 fps one-sided). Takes effect "
+                "when the Grass overlay step runs again.",
+    },
     "grass_colour_detail_m": {
         "type": float,
         "default": 8.0,
@@ -1384,6 +1394,7 @@ list_grass_vars = [
     "grass_colour_detail_m",
     "grass_addon_orthos",
     "grass_varied_tufts",
+    "grass_two_sided_blades",
 ]
 
 # grass_enabled switched grass on inside the vegetation overlay; since grass

@@ -99,6 +99,7 @@ class GrassSettings:
     pave_buffer_m: float = 2.0
     addon_orthos: bool = True           # see the photos scenery packs drape over the ortho
     varied_tufts: bool = True           # several tuft types in patches (False: the classic tuft)
+    two_sided_blades: bool = False      # blade triangles written with both windings
     workers: int = 0                    # 0 = max(2, min(8, cores - 4))
 
     @property
@@ -137,7 +138,12 @@ class Geometry:
 
     varied: several tuft types (see TUFT_TYPES) in noise-driven patches, built
     to the triangle count the classic tuft has at each level; classic: one
-    24-blade tuft in three sizes."""
+    24-blade tuft in three sizes.
+
+    two_sided: every blade triangle written with both windings, in case
+    X-Plane's 3-d forest shader culls back faces.  It does not seem to (its
+    own trees are one-sided, and RCKH looked the same either way); one-sided
+    halves the grass triangles, 55 -> 59 fps there."""
     tiers: list = field(default_factory=lambda: [(110.0, 24, 3, 1.0), (220.0, 10, 2, 2.2), (230.0, 0, 1, 1.0)])
     contrast: list = field(default_factory=lambda: [1.0, 0.6, 0.0])
     wind: list = field(default_factory=lambda: [1.0, 1.0, 0.0])
@@ -146,6 +152,7 @@ class Geometry:
     spacing: float = 1.0
     shadows: bool = False
     varied: bool = True
+    two_sided: bool = False
 
 
 # ── projection ───────────────────────────────────────────────────────────────
@@ -490,7 +497,7 @@ def _tuft(seed, height, n_blades, segs, width_scale, contrast, tip):
         if tip <= 0.3:
             a0 = base + 2 * (segs - 1)
             tris.append((a0, a0 + 2, a0 + 1))
-        for t in tris:                      # both windings: the 3-d shader culls back faces
+        for t in tris:                      # each pair of windings; write_for keeps one unless two_sided
             idx.extend(t)
             idx.extend((t[0], t[2], t[1]))
     if n_blades == 0:                       # empty mesh: one zero-area triangle
@@ -519,6 +526,8 @@ def write_for(path, tex_name, k, geo=None):
         for ti, (far, blades, segs, wscale) in enumerate(geo.tiers):
             verts, idx = _tuft(1000 * k + vi, height * geo.height[ti], blades, segs, wscale,
                                geo.contrast[ti], geo.tip[ti])
+            if not geo.two_sided and len(idx) > 3:
+                idx = [x for i in range(0, len(idx), 6) for x in idx[i:i + 3]]
             wind = geo.wind[ti]
             out.append(f"MESH\tg0_{name}{ti}\t{near:g}\t{far:g}\t{len(verts)}\t{len(idx)}"
                        f"\t{1.0 * wind:g}\t{0.15 * wind:g}\t10.0{flag}")
@@ -604,12 +613,12 @@ class _Mesh:
         self.verts.append((x, y, z, uv[0], uv[1], wgt))
         return len(self.verts) - 1
 
-    def indices(self):
+    def indices(self, two_sided=False):
         if len(self.verts) == 3 and self.verts[0] == self.verts[1] == self.verts[2]:
             return [0, 1, 2]                # the empty mesh
         idx = []
-        for a, b, c in self.tris:           # both windings: the 3-d shader culls back faces
-            idx += [a, b, c, a, c, b]
+        for a, b, c in self.tris:
+            idx += [a, b, c, a, c, b] if two_sided else [a, b, c]
         return idx
 
 
@@ -763,7 +772,7 @@ def _write_varied_for(path, tex_name, k, geo):
         for ti, (far, blades, segs, wscale) in enumerate(geo.tiers):
             m = _varied_tuft(tt, 1000 * k + vi, ti, blades * _blade_cost(segs) if blades else 0,
                              wscale, geo.contrast[ti])
-            idx = m.indices()
+            idx = m.indices(geo.two_sided)
             wind = geo.wind[ti]
             out.append(f"MESH\t{tt.name}{ti}\t{near:g}\t{far:g}\t{len(m.verts)}\t{len(idx)}"
                        f"\t{1.0 * wind:g}\t{0.15 * wind:g}\t10.0{flag}")
@@ -1203,7 +1212,7 @@ class GrassTile:
         remove_tile_assets(self.pack_dir, self.lat, self.lon)
         gdir = os.path.join(self.pack_dir, "grass", name)
         os.makedirs(gdir, exist_ok=True)
-        geo = Geometry(varied=s.varied_tufts)
+        geo = Geometry(varied=s.varied_tufts, two_sided=s.two_sided_blades)
         write_empty_billboard(gdir, geo.varied)
         defs = []
         for i in range(k):

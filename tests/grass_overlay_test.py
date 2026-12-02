@@ -355,6 +355,38 @@ class ForestFileTest(unittest.TestCase):
         self.assertEqual(n_3d, 3 * sum(len(t) for t in trees))
         self.assertTrue(any(l.startswith("CHOICE_PARAMS") for l in v_lines))
 
+    def test_two_sided_blades_add_the_reverse_winding_only(self):
+        def meshes(geo):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "c.for")
+                GRASS.write_for(path, "c00.png", 2, geo)
+                lines = open(path).read().splitlines()
+            out, cur = {}, None
+            for l in lines:
+                if l.startswith("MESH\t"):
+                    cur = l.split("\t")[1]
+                    out[cur] = ([], [])
+                elif l.startswith("VERTEX"):
+                    out[cur][0].append(l)
+                elif l.startswith("IDX"):
+                    out[cur][1].extend(int(x) for x in l.split("\t")[1].split())
+            return out
+
+        for varied in (True, False):
+            one = meshes(GRASS.Geometry(varied=varied))
+            two = meshes(GRASS.Geometry(varied=varied, two_sided=True))
+            self.assertEqual(one.keys(), two.keys())
+            for name, (verts, idx) in one.items():
+                verts2, idx2 = two[name]
+                self.assertEqual(verts, verts2)
+                if len(idx) == 3:                       # the empty mesh
+                    self.assertEqual(idx2, idx)
+                    continue
+                self.assertEqual(len(idx2), 2 * len(idx))
+                for k in range(0, len(idx), 3):
+                    a, b, c = idx[k:k + 3]
+                    self.assertEqual(idx2[2 * k:2 * k + 6], [a, b, c, a, c, b])
+
     def test_varied_texture_is_one_shade_folded_across_the_blade(self):
         from PIL import Image
         with tempfile.TemporaryDirectory() as tmp:
@@ -574,7 +606,7 @@ class PipelineWiringTest(unittest.TestCase):
         code, result = self._code(PIPELINE.process_grass_tile)
         self.assertTrue(result)
         self.assertIn("GrassSettings(airport_buffer_m=750.0, full_tile=False, colour_detail_m=8.0, "
-                      "addon_orthos=True, varied_tufts=True)", code)
+                      "addon_orthos=True, varied_tufts=True, two_sided_blades=False)", code)
         self.assertIn("GRASS.run(", code)
         self.assertIn("reuse_cache        = True", code)
         self.assertRegex(code, r"out_dsf            = '[^']*yOrtho4XP_Grass_Overlays[^']*\+10\+020\.dsf'")
