@@ -915,7 +915,7 @@ cfg_tile_vars = {
         "default": True,
         "short_name": "grass_tufts",
         "hint": "Plant several kinds of grass tuft -- mown lawn, lawn with "
-                "clover, meadow, tussocks with dry blades, tall grass gone to "
+                "clover, meadow, tussocks, tall grass gone to "
                 "seed -- in patches, with curved blades shaded along their "
                 "length and across their width, about three times as many "
                 "blades per tuft at the same triangle count. Off: the classic "
