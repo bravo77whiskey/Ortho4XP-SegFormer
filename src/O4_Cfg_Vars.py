@@ -407,7 +407,7 @@ cfg_tile_vars = {
     },
     "use_decal_on_terrain": {
         "type": bool,
-        "default": False,
+        "default": True,
         "hint": "Terrain files for all but water triangles will contain a detail decal directive (see terrain_decal). The effect is noticeable at very low altitude and helps to overcome the orthophoto blur at such levels. Can be slightly distracting at higher altitude.",
     },
     "terrain_decal": {
