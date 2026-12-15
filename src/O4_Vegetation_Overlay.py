@@ -57,6 +57,7 @@ import O4_Veg_Density as DENSITY
 import O4_Forest_Stands as STANDS
 import O4_Veg_Lowzoom as LOWZOOM
 import O4_Veg_Woody_Texture as WOODY
+import O4_Wild_Plants as WILD
 import O4_Canopy_Height as CANOPY
 import O4_Forest_Spacing as FOREST_SPACING
 import O4_Tree_Sizes as TREE_SIZES
@@ -901,6 +902,20 @@ def _texture_woody_enabled():
 def _texture_woody_airports():
     """Setting veg_texture_woody_airports, passed in as O4_VEG_TEXTURE_WOODY_AIRPORTS; off unless 1."""
     return _veg_flag("O4_VEG_TEXTURE_WOODY_AIRPORTS", default=False)
+
+
+def _crown_plants_enabled():
+    return _veg_flag("O4_VEG_CROWN_PLANTS", default=False)
+
+
+def _crown_plant_polys(sites, lat_n, lat_s, lon_w, lon_e, tile_lat, tile_lon):
+    """One native ground mix per detected crown. Point forests use full density."""
+    groups = {}
+    for fy, fx, kind in sites:
+        lo, la = lon_w + fx * (lon_e - lon_w), lat_n - fy * (lat_n - lat_s)
+        if tile_lon <= lo < tile_lon + 1 and tile_lat <= la < tile_lat + 1:
+            groups.setdefault(WILD.FORESTS[kind], []).append((lo, la))
+    return [(path, POINT_MODE + 255, points) for path, points in groups.items()]
 
 
 def _woody_blocked(canopy_inside, airports, lat_n, lat_s, lon_w, lon_e):
@@ -3072,7 +3087,9 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
     # Airports in reach: their boundaries keep the canopy network's trees,
     # their runways' approach surfaces cap tree heights.
     tile_airports = []
-    if custom_scenery_dir and (_approach_heights_enabled() or (_canopy_enabled() and _canopy_airports_only())):
+    crown_plants = _texture_woody_enabled() and _crown_plants_enabled() and _canopy_enabled()
+    if custom_scenery_dir and (_approach_heights_enabled() or crown_plants
+                               or (_canopy_enabled() and _canopy_airports_only())):
         try:
             tile_airports = APT.airports_for_tile(
                 os.path.dirname(os.path.abspath(custom_scenery_dir)), int(math.floor(lat)),
@@ -3080,6 +3097,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         except Exception as exc:
             print(f"[Veg] airports unreadable ({exc!r}): no airport boundaries or approach caps")
             tile_airports = []
+            crown_plants = False
     approach_surfaces = (APPROACH.runway_surfaces(tile_airports, _mesh_file_for_tile(tex_dir, lat, lon))
                          if _approach_heights_enabled() else [])
     if approach_surfaces:
@@ -3666,6 +3684,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         # Woods both tree models miss, read from the texture (veg_texture_woody).
         woody_tree = None
         woody_sig = None
+        ground_peaks = []
         if _texture_woody_enabled() and WOODY.applies(zl) and not mesh_water_full:
             if img is None:
                 _t = time.perf_counter()
@@ -3680,7 +3699,9 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
                 known, ignore = _woody_known_ignore(
                     veg_map, tree_support, upscale_trees, lowzoom_tree, canopy_maps,
                     mesh_water_mask, tile_airports, lat_n, lat_s, lon_w, lon_e)
-                woody_tree = WOODY.woody_mask(img, mpp, zl, known=known, ignore=ignore)
+                woody_tree = WOODY.woody_mask(
+                    img, mpp, zl, known=known, ignore=ignore,
+                    ground_peaks=ground_peaks if crown_plants and canopy_maps is not None else None)
                 # Not over what SegFormer calls water (dark rivers and ponds).
                 woody_tree[veg_map == SEGFORMER.CLASS_WATER] = 0
                 timings['woody'] += time.perf_counter() - _t
@@ -4098,6 +4119,25 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
                 height_cap_map = APPROACH.cap_map(_near, lat_n, lat_s, lon_w, lon_e, img_h, img_w)
                 approach_sig = APPROACH.signature(_near) + (forest_copies is not None,)
 
+        ground_polys = []
+        if ground_peaks:
+            clear = _airfield_mask(tile_airports, lat_n, lat_s, lon_w, lon_e, img_h, img_w)
+            if blocked is not None:
+                clear |= blocked
+            for name in ("water", "managed", "orchard", "farmland"):
+                context = local_context_masks.get(name)
+                if context is not None:
+                    clear |= context > 0
+            if _covered_fracs:
+                for x0, y0, x1, y1 in covered_rects_to_px(_covered_fracs, img_w, img_h):
+                    clear[y0:y1, x0:x1] = True
+            sites = WILD.crown_sites(ground_peaks, veg_map, tree_mask, excl_mask, clear,
+                                     canopy_maps[0], height_cap_map, mpp)
+            ground_polys = _crown_plant_polys(sites, lat_n, lat_s, lon_w, lon_e, lat, lon)
+            if ground_polys:
+                woody_sig += (hashlib.sha256(repr(ground_polys).encode()).hexdigest(),)
+            del clear
+
         _poly_cache_file = os.path.join(cache_dir, fname.replace('.dds', '_vegpoly.pkl'))
         if leaf_types is not None:
             _asset_mode = 'leaf_type_maps_v1'
@@ -4153,7 +4193,9 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
 
         if not tree_mask.any():
             if not disable_cache:
-                _save_dds_polygon_cache(_poly_cache_file, _poly_cache_key, (), {})
+                _save_dds_polygon_cache(_poly_cache_file, _poly_cache_key, ground_polys, {})
+            polygons.extend(ground_polys)
+            n_tree += len(ground_polys)
             if disable_cache:
                 _remove_cache_files(_dds_cache_files)
             continue
@@ -4251,6 +4293,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
             _t = time.perf_counter()
             p = _process_tree_mask(tree_mask, **kwargs)
             timings['contours'] += time.perf_counter() - _t
+        p.extend(ground_polys)
         n_tree += len(p); polygons.extend(p)
         for veg_type, count in dds_type_counts.items():
             tree_type_counts[veg_type] = tree_type_counts.get(veg_type, 0) + int(count)

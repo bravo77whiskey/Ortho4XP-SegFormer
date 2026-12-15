@@ -6,6 +6,40 @@ from PIL import Image
 
 import O4_Grass_Overlay as grass
 import O4_Wild_Plants as wild
+import O4_Vegetation_Overlay as veg
+
+
+def test_ground_crowns_respect_spacing_height_and_exclusions():
+    cls = np.full((100, 100), 2, np.uint8)
+    trees, excluded, field = (np.zeros_like(cls, bool) for _ in range(3))
+    heights = np.zeros((50, 50), np.float32)
+    caps = np.full_like(cls, 255)
+    peaks = [np.array([[.50, .50, 1.1, .21], [.50, .53, 1.6, .31], [.20, .20, 2.3, .32]])]
+
+    def sites():
+        return wild.crown_sites(peaks, cls, trees, excluded, field, heights, caps, 1)
+
+    assert sites() == [(.20, .20, wild.DENSE), (.50, .53, wild.MIXED)]
+    heights[10, 10] = .8
+    assert sites()[0][2] == wild.TALL
+    heights[10, 10] = 3
+    assert len(sites()) == 1
+    for mask in (trees, excluded, field):
+        mask[49, 51] = True
+        assert not sites()
+        mask[:] = False
+    caps[50, 51] = 1
+    assert not sites()
+    caps[:] = 255
+    for cover in (1, 3, 4, 5, 6, 7, 8, 255):
+        cls[50, 51] = cover
+        assert not sites()
+
+
+def test_ground_crown_point_forests_respect_tile_ownership():
+    sites = [(.5, .25, wild.LOW), (.5, .75, wild.TALL), (.25, .125, wild.LOW)]
+    assert veg._crown_plant_polys(sites, 48, 47, 8, 10, 47, 8) == [
+        (wild.FORESTS[wild.LOW], 767, [(8.5, 47.5), (8.25, 47.75)])]
 
 
 def field(mpp=1):

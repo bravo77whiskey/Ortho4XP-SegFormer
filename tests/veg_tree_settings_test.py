@@ -40,6 +40,7 @@ NEW_VARS = (
     "veg_texture_tree_check",
     "veg_texture_woody",
     "veg_texture_woody_airports",
+    "veg_crown_plants",
     "veg_texture_density",
     "veg_density_half_res",
     "veg_canopy_fast_attention",
@@ -58,6 +59,12 @@ class TreeSettingsTests(unittest.TestCase):
         self.assertIn("veg_forest_hole_min_m2", CFGVARS.cfg_vars)
         self.assertIn("veg_forest_hole_min_m2", CFGVARS.list_veg_legacy_vars)
         self.assertNotIn("veg_forest_hole_min_m2", CFGVARS.list_veg_vars)
+
+    def test_ground_crowns_opt_in(self):
+        self.assertFalse(CFGVARS.cfg_vars["veg_crown_plants"]["default"])
+        for on in (True, False):
+            with mock.patch.dict(os.environ, self._env_for(veg_crown_plants=on)):
+                self.assertEqual(VEG._crown_plants_enabled(), on)
 
     def test_defaults_match_the_overlay_constants(self):
         self.assertEqual(CFGVARS.cfg_vars["veg_canopy_min_conf"]["default"], VEG.CANOPY_MIN_CONFIDENCE)

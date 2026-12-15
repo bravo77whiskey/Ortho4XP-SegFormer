@@ -738,16 +738,16 @@ cfg_tile_vars = {
         "type": bool,
         "default": False,
         "short_name": "veg_tex_woody",
-        "hint": "ZL16 and up: plant woods the tree models miss, read from the "
-                "texture itself: dark-green areas of at least 1 ha at ZL16-18, "
-                "closed tree crowns at ZL19, plus single trees: round crowns "
-                "much darker than the open ground around them, planted at their "
-                "own size (from ~1 m radius at ZL19, 2.3 m at ZL17, 5 m at "
-                "ZL16). For dense tropical bush, gallery forest and field trees "
-                "that SegFormer calls rangeland (West Africa). Crop fields, "
-                "grass and towns stay open; inside airports the canopy model "
-                "still decides (see veg_texture_woody_airports). Searches only "
-                "where the tree models plant nothing; about 3-4 s per texture.",
+        "hint": "Use the ortho to find woods the tree models miss. At ZL16-18, "
+                "look for dark green areas of at least 1 ha with variation at "
+                "the scale of tree crowns. At ZL19 and above, look for closed "
+                "tree canopy. At all these zooms, also plant individual round "
+                "crowns much darker than their surroundings (minimum radius "
+                "about 1 m at ZL19, 2.3 m at ZL17, 5 m at ZL16). Useful for "
+                "tropical bush, riverbanks and field trees classified as "
+                "rangeland. The canopy model still decides inside airports "
+                "unless veg_texture_woody_airports is enabled. Adds about "
+                "3-4 s per texture.",
     },
     "veg_texture_woody_airports": {
         "type": bool,
@@ -758,6 +758,15 @@ cfg_tile_vars = {
                 "canopy model decides. The airfield itself (runway strips and "
                 "40 m around pavement) stays clear; runway approaches still "
                 "cap tree heights.",
+    },
+    "veg_crown_plants": {
+        "type": bool,
+        "default": False,
+        "short_name": "veg_crown_plants",
+        "hint": "Use small crown detections on open rangeland for X-Plane 12 "
+                "ground grasses and low shrubs. Requires veg_texture_woody "
+                "and canopy maps at ZL18 or higher. Keeps existing trees. "
+                "Applies to the Vegetation overlay independently of Grass.",
     },
     "veg_texture_density": {
         "type": bool,
@@ -1349,6 +1358,7 @@ list_veg_vars = [
     "veg_texture_tree_check",
     "veg_texture_woody",
     "veg_texture_woody_airports",
+    "veg_crown_plants",
     "veg_texture_density",
     "veg_density_half_res",
     "veg_res_m",
@@ -1519,7 +1529,7 @@ settings_sections = (
                        "veg_simplify_m", "veg_excl_buffer_m", "veg_res_m",
                        "veg_upscale_gap_trees", "veg_osm_rescue_rangeland",
                        "veg_texture_tree_check", "veg_texture_woody",
-                       "veg_texture_woody_airports", "veg_texture_density", "veg_density_half_res")),
+                       "veg_texture_woody_airports", "veg_crown_plants", "veg_texture_density", "veg_density_half_res")),
         ("Canopy model (ZL18+)", ("veg_canopy", "veg_canopy_min_conf",
                                   "veg_canopy_seg_min_h_m", "veg_canopy_add_min_h_m",
                                   "veg_canopy_airfield_only",

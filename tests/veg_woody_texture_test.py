@@ -53,6 +53,27 @@ class ColourRuleTests(unittest.TestCase):
         m = WOODY.woody_mask(self.texture(), 1.2, 16, min_area_m2=100, lone=False)
         self.assertGreater(m[405:435, 105:135].mean(), 0.9)
 
+    def test_smooth_dark_green_interior_stays_open_beside_bush(self):
+        # Same mean colour on both sides. A gentle gradient and low noise
+        # across a field or pond are not evidence of tree crowns.
+        for zl, mpp in ((16, 2.2), (17, 1.1), (18, 0.55)):
+            with self.subTest(zl=zl):
+                rng = np.random.default_rng(21)
+                img = _noisy((800, 1200), (150, 150, 90), 4, rng)
+                block = img[200:600, 200:1000]
+                block[:, :400] = _noisy((400, 400), (35, 75, 30), 4, rng)
+                block[:, 400:] = _noisy((400, 400), (35, 75, 30), 0.7, rng)
+                block[:, 400:] += np.linspace(-10, 10, 400)[None, :, None]
+                m = WOODY.woody_mask(img.astype(np.uint8), mpp, zl, lone=False)
+                self.assertGreater(m[250:550, 250:550].mean(), 0.95)
+                self.assertFalse(m[250:550, 650:950].any())
+
+    def test_smooth_green_patch_cannot_count_towards_wood_area(self):
+        img = np.full((400, 400, 3), (150, 150, 90), np.uint8)
+        img[125:275, 125:275] = (35, 75, 30)    # 2.25 ha including the interior
+        m = WOODY.woody_mask(img, 1.0, 17, lone=False)
+        self.assertFalse(m.any())
+
     def test_greenness_is_relative_to_the_texture(self):
         # A grey haze over everything (colour correction) keeps the same woods.
         img = self.texture().astype(np.float32)
@@ -112,6 +133,23 @@ class LoneCrownTests(unittest.TestCase):
         m = WOODY.lone_crowns(self.texture(), self.MPP)
         self.assertEqual(m[285:316, 285:316].sum(), 0)
         self.assertEqual(m[285:316, 65:96].sum(), 0)
+
+    def test_small_green_crown_can_seed_ground_cover_without_changing_trees(self):
+        img = np.full((300, 300, 3), (145, 150, 105), np.uint8)
+        cv2.circle(img, (75, 75), 5, (75, 120, 55), -1)   # low contrast, round, green
+        cv2.circle(img, (75, 225), 5, (90, 110, 135), -1)  # blue shadow
+        cv2.circle(img, (225, 75), 5, (45, 65, 30), -1)    # tree
+        img[215:220, 165:285] = (75, 120, 55)              # stripe
+        for zl in (17, 18, 19):
+            peaks = []
+            trees = WOODY.woody_mask(img, self.MPP, zl, ground_peaks=peaks)
+            np.testing.assert_array_equal(trees, WOODY.woody_mask(img, self.MPP, zl))
+            self.assertTrue(trees[75, 225])
+            if zl < 18:
+                self.assertFalse(peaks)
+            else:
+                self.assertTrue(peaks)
+                np.testing.assert_allclose(np.vstack(peaks)[:, :2] * 300, [[75.5, 75.5]], atol=1)
 
     def test_lone_crowns_skip_the_minimum_area_and_can_be_switched_off(self):
         img = self.texture()
@@ -230,7 +268,8 @@ class InputTests(unittest.TestCase):
 
 
 class WoodyPipelineTests(unittest.TestCase):
-    def run_texture(self, zl, *, enabled=True, airport=False, res_m=None, woody=None, airports_too=False):
+    def run_texture(self, zl, *, enabled=True, airport=False, res_m=None, woody=None,
+                    airports_too=False, plants=False):
         """Capture the mask handed to production polygonization."""
         seg = VEG.SEGFORMER
         name = f"34336_26384_BI{zl}.dds"
@@ -255,6 +294,7 @@ class WoodyPipelineTests(unittest.TestCase):
             patch(VEG, "dds_bounds", return_value=(47.003, 47.0, 8.0, 8.004))
             patch(seg, "load_dds_or_none", return_value=rgb)
             patch(VEG, "_texture_woody_enabled", return_value=enabled)
+            patch(VEG, "_crown_plants_enabled", return_value=plants)
             patch(VEG, "_texture_tree_check_enabled", return_value=False)
             patch(seg, "tree_support_enabled", return_value=False)
             patch(VEG, "_upscale_gap_trees_enabled", return_value=False)
@@ -279,7 +319,17 @@ class WoodyPipelineTests(unittest.TestCase):
                 "context_masks": {"forest": np.zeros(shape, np.uint8)}} if res_m is None else None)
             patch(VEG, "_osm_forest_rescue_enabled", return_value=False)
             patch(VEG, "_spacing_rules_enabled", return_value=False)
-            calc = patch(VEG.WOODY, "woody_mask", side_effect=lambda img, mpp, z, **kw: woody.copy())
+
+            def detect(img, mpp, z, **kw):
+                if kw.get("ground_peaks") is not None:
+                    kw["ground_peaks"].append(np.array([
+                        [.5, .5, 1.6, .32],        # clear rangeland
+                        [.125, .125, 1.6, .32],    # runway
+                        [.375, .375, 1.6, .32],    # building
+                    ]))
+                return woody.copy()
+
+            calc = patch(VEG.WOODY, "woody_mask", side_effect=detect)
             patch(VEG, "_load_dds_polygon_cache", side_effect=lambda path, key: cache_keys.append(key))
             patch(VEG, "_process_tree_mask",
                   side_effect=lambda mask, **kwargs: captured.append(mask.copy()) or [])
@@ -290,6 +340,17 @@ class WoodyPipelineTests(unittest.TestCase):
                     avoid_simheaven_buildings=False, avoid_simheaven_forests=False,
                     use_leaf_type_maps=False, use_xp_forests=False, bld_excl_m=0)
         return calc, captured, cache_keys
+
+    def test_crown_plants_follow_exclusions_and_change_cache_without_adding_trees(self):
+        options = dict(woody=np.zeros((128, 128), np.uint8), airport=True, airports_too=True)
+        _, original, off = self.run_texture(19, **options)
+        with mock.patch.object(VEG, "_crown_plant_polys", wraps=VEG._crown_plant_polys) as emit:
+            _, masks, on = self.run_texture(19, plants=True, **options)
+        self.assertEqual(emit.call_args.args[0], [(.5, .5, VEG.WILD.MIXED)])
+        np.testing.assert_array_equal(masks[0], original[0])
+        self.assertNotEqual(off[0]["lowzoom_sig"], on[0]["lowzoom_sig"])
+        calc, _, _ = self.run_texture(19, plants=True, airport=False)
+        self.assertIsNone(calc.call_args.kwargs["ground_peaks"])
 
     def test_woods_added_where_both_models_see_none(self):
         for zl in (16, 17, 18, 19):

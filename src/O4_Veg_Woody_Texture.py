@@ -7,7 +7,7 @@ This module finds them in the ortho itself:
 
 * ZL16-18 (colour): dark-green pixels (GREEN_REL of the local reference,
   under LUM_REL of the texture's median brightness), averaged over a crown,
-  closed / opened, crop rows vetoed, and only areas of
+  closed / opened, smooth surfaces and crop rows vetoed, and only areas of
   at least MIN_AREA_M2. Crop fields are olive and stay out; at ZL18 this was
   cleaner than counting crowns, which over-filled farmland.
 * ZL19: crown pieces within LINK_M of each other count as one wood for the
@@ -49,7 +49,7 @@ import cv2
 import numpy as np
 
 # Bump when the algorithm changes so polygon caches cannot replay older masks.
-SIGNATURE = "woody-texture-4"
+SIGNATURE = "woody-texture-5"
 
 CROWN_MIN_ZL = 19          # crowns from here up, colour below
 MIN_ZL = 16
@@ -74,6 +74,8 @@ SHARE = 0.6
 SHARE_WIN_M = 12.0
 CLOSE_M = 8.0
 OPEN_M = 6.0
+DETAIL_WIN_M = 24.0
+MIN_DETAIL = 1.15 / 255.0  # mean absolute brightness residual at crown scale
 
 # Crown rule (ZL19+)
 CROWN_RADII_M = (0.75, 1.1, 1.6, 2.3, 3.3, 4.8, 7.0)
@@ -101,7 +103,7 @@ def applies(zl):
 
 def _mean(a, metres, mpp):
     size = max(3, int(round(metres / mpp)) | 1)
-    return cv2.blur(a.astype(np.float32), (size, size), borderType=cv2.BORDER_REFLECT)
+    return cv2.blur(a.astype(np.float32, copy=False), (size, size), borderType=cv2.BORDER_REFLECT)
 
 
 def _disk(metres, mpp):
@@ -212,7 +214,13 @@ def colour_mask(rgb, mpp, tex=None):
     m = (_mean(dark_green, SHARE_WIN_M, mpp) >= SHARE).astype(np.uint8)
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, _disk(CLOSE_M, mpp))
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, _disk(OPEN_M, mpp)) > 0
-    return m & ~_crop_rows(lum, mpp)
+    # Dark green ponds and smooth fields can pass the colour test for
+    # hectares. Look for variation over several crowns before measuring
+    # area, so a smooth interior cannot qualify a narrow rim as a wood.
+    # Reuse the crown blur and its buffer on full-size textures.
+    cv2.absdiff(lum, lu_s, dst=lu_s)
+    textured = _mean(lu_s, DETAIL_WIN_M, mpp) >= MIN_DETAIL
+    return m & textured & ~_crop_rows(lum, mpp)
 
 
 def _blob_scales(lum, mpp):
@@ -497,7 +505,44 @@ def crown_cover(rgb, mpp, tex=None, peaks=None):
     return _mean(cover, COVER_WIN_M, mpp), lum
 
 
-def lone_crowns(rgb, mpp, tex=None, peaks=None):
+def _ground_peaks(means, ys, xs, rad_m, mpp, inner, light, ground, output):
+    """Collect small, moderately dark crowns below the single-tree contrast.
+
+    Check the inner disc and its rim in eight directions. An edge, roof
+    corner or narrow shadow seldom has green foliage and relief all around.
+    Coordinates are fractional pixel centres for the coarser placement grid.
+    """
+    red, green, blue = inner.T
+    candidate = ((light > LONE_MAX_CONTRAST * ground) & (light <= 0.80 * ground)
+                 & (green > 1.06 * red) & (green > 1.14 * blue))
+    y, x = ys[candidate], xs[candidate]
+    if not len(y):
+        return
+    r = rad_m / mpp
+    angles = np.arange(8) * (math.pi / 4)
+
+    def ring(scale):
+        yy = y[:, None] + np.rint(scale * r * np.sin(angles)).astype(int)
+        xx = x[:, None] + np.rint(scale * r * np.cos(angles)).astype(int)
+        yy = yy.clip(0, means.h - 1)
+        xx = xx.clip(0, means.w - 1)
+        return [a.reshape(-1, 8) for a in means(yy.ravel(), xx.ravel(), max(1, round(0.2 * r)))]
+
+    exg, core = ring(0.72)
+    outer, rim = ring(1.65)
+    keep = (((exg > 0.07) & (core < 0.92 * ground[candidate, None])).sum(axis=1) >= 6)
+    keep &= (rim > 1.14 * core).sum(axis=1) >= 5
+    # The tip of a narrow strip has a round response, but one direction
+    # continues into the strip at the same depth as the centre.
+    keep &= (rim > 1.05 * light[candidate, None]).all(axis=1)
+    keep &= exg.mean(axis=1) > outer.mean(axis=1) + 0.035
+    if keep.any():
+        score = 1 - light[candidate][keep] / ground[candidate][keep]
+        output.append(np.column_stack(((y[keep] + 0.5) / means.h, (x[keep] + 0.5) / means.w,
+                                       np.full(len(score), rad_m), score)))
+
+
+def lone_crowns(rgb, mpp, tex=None, peaks=None, ground_peaks=None):
     """Discs (uint8 0/1) of single crowns: dark, round, green blobs on lighter ground."""
     tex = tex or _Texture(rgb)
     lum = tex.lum
@@ -516,12 +561,14 @@ def lone_crowns(rgb, mpp, tex=None, peaks=None):
         ground = lum_means(ys, xs, max(2, int(round(LONE_RING * rpx))))[1]
         ok = ((l_in <= LONE_MAX_CONTRAST * ground)
               & (g_in >= LONE_G_OVER_R * r_in) & (g_in >= LONE_G_OVER_B * b_in))
+        if ground_peaks is not None and rad_m <= 2.3:
+            _ground_peaks(lum_means, ys, xs, rad_m, mpp, inner, l_in, ground, ground_peaks)
         _paint(ys[ok], xs[ok], rpx, lum.shape, out)
     return out
 
 
 def woody_mask(rgb, mpp, zl, *, min_area_m2=MIN_AREA_M2, link_m=None, lone=True,
-               known=None, ignore=None):
+               known=None, ignore=None, ground_peaks=None):
     """Native uint8 0/1 mask of woody areas (and, with ``lone``, single crowns) for a ZL16+ texture.
 
     ``known``: trees the overlay already plants there (bool, texture size). The
@@ -529,7 +576,8 @@ def woody_mask(rgb, mpp, zl, *, min_area_m2=MIN_AREA_M2, link_m=None, lone=True,
     area, so a missed edge of a mapped forest is kept. ``ignore``: pixels whose
     result does not matter (water, where the canopy network decides); not
     searched, not counted. Either one only changes the result inside them,
-    and near the edge of a skipped window."""
+    and near the edge of a skipped window. An optional list ``ground_peaks``
+    collects separate low-plant candidates at ZL18+ without changing trees."""
     if rgb.ndim != 3 or rgb.shape[2] < 3 or rgb.dtype != np.uint8:
         raise ValueError("Expected HxWx3 uint8 RGB")
     if not math.isfinite(mpp) or mpp <= 0:
@@ -554,5 +602,5 @@ def woody_mask(rgb, mpp, zl, *, min_area_m2=MIN_AREA_M2, link_m=None, lone=True,
     counted = known if (crowns and known is not None) else None
     woody = _remove_small(woody, mpp, min_area_m2, link_m, counted).astype(np.uint8)
     if lone:
-        woody |= lone_crowns(rgb, mpp, tex, peaks)
+        woody |= lone_crowns(rgb, mpp, tex, peaks, ground_peaks if zl >= 18 else None)
     return woody

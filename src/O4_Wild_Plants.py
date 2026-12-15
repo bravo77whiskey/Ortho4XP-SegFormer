@@ -19,6 +19,57 @@ FORESTS = tuple("lib/vegetation/planters/ground/" + name + ".for"
 MAX_HEIGHT_M = 1.2
 
 
+def crown_sites(peaks, classes, trees, excluded, airfield, heights, caps, mpp):
+    """Select sparse ground mixes around small crown peaks, in image fractions.
+
+    Keep these separate from the grass pass. Each resolved crown earns one
+    point, with no satellites. The canopy model can veto a high crown but
+    a low reading alone never qualifies a patch.
+    """
+    if not peaks:
+        return []
+    a = np.vstack(peaks)
+    h, w = classes.shape
+    y, x = (a[:, :2] * (h, w)).astype(int).T
+    candidates = np.flatnonzero(classes[y, x] == 2)
+    # Stronger peaks win within 5 m, including peaks at a different scale.
+    order = candidates[np.argsort(-a[candidates, 3], kind="stable")]
+    cells = {}
+    sites = []
+    margin = max(1, math.ceil(4 / mpp))
+    ch, cw = heights.shape
+    for i in order:
+        fy, fx, radius, strength = a[i]
+        cy, cx = y[i], x[i]
+        roi = np.s_[max(0, cy-margin):cy+margin+1, max(0, cx-margin):cx+margin+1]
+        if (excluded[roi].any() or airfield[roi].any() or trees[roi].any()
+                or (classes[roi] != 2).any()):
+            continue
+        if caps is not None and caps[roi].min() < MAX_HEIGHT_M:
+            continue
+        # Height maps may be coarser or finer than the polygon grid.
+        ry, rx = radius / (h * mpp), radius / (w * mpp)
+        top = heights[max(0, int((fy-ry)*ch)):math.ceil((fy+ry)*ch),
+                      max(0, int((fx-rx)*cw)):math.ceil((fx+rx)*cw)].max()
+        if not 0 <= top <= MAX_HEIGHT_M:
+            continue
+        my, mx = fy * h * mpp, fx * w * mpp
+        gy, gx = int(my // 5), int(mx // 5)
+        if any((my-yy)**2 + (mx-xx)**2 < 25
+               for j in range(gy-1, gy+2) for k in range(gx-1, gx+2)
+               for yy, xx in cells.get((j, k), ())):
+            continue
+        cells.setdefault((gy, gx), []).append((my, mx))
+        if radius <= 1.1:
+            kind = GRASS if strength < 0.26 else LOW
+        elif radius <= 1.6:
+            kind = LOW if strength < 0.26 else MIXED
+        else:
+            kind = TALL if top >= 0.6 else DENSE if strength >= 0.28 else MIXED
+        sites.append((fy, fx, kind))
+    return sites
+
+
 def sites(lab, cls, allowed, mpp, seed):
     """Return (row, column, forest index) for each site, at pixel centres."""
     empty = np.empty((0, 3), np.int32)
