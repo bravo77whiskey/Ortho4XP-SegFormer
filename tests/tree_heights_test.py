@@ -20,6 +20,7 @@ import O4_Forest_Heights as FOREST_HEIGHTS
 import O4_Landcover_Inference as SEGFORMER
 import O4_Tree_Sizes as TREE_SIZES
 import O4_Vegetation_Overlay as VEG
+import O4_Wild_Plants as WILD
 
 XP_FORESTS = Path(os.environ.get(
     "O4_TEST_XP_FORESTS",
@@ -134,8 +135,33 @@ class TreeSizeTests(unittest.TestCase):
     def test_short_trees_become_shrubs(self):
         self.assertIn("shrubs_small", TREE_SIZES.sized_tree_path("broad", "tmp", "wet", 2.0))
         self.assertIn("shrubs_pines", TREE_SIZES.sized_tree_path("coni", "tmp", "wet", 3.0))
-        self.assertEqual(TREE_SIZES.sized_tree_path("broad", "hot", "dry", 3.0),
-                         "lib/g8/shrb_hot_dry.for")
+        self.assertEqual(TREE_SIZES.sized_tree_path("broad", "hot", "wet", 3.0),
+                         "lib/g8/shrb_hot_wet.for")
+
+    def test_dry_hot_shrubs_avoid_barberry_and_respect_caps(self):
+        for temp in ("hot", "vhot"):
+            for moist in ("dry", "sdry"):
+                path = f"lib/g8/broad_{temp}_{moist}.for"
+                self.assertTrue(TREE_SIZES.shrub_path(path, 3).endswith("shrubs_small.for"))
+                self.assertTrue(TREE_SIZES.shrub_for_height(path, 4).endswith("shrubs_medium.for"))
+                self.assertTrue(TREE_SIZES.sized_tree_path("broad", temp, moist, 3).endswith("shrubs_small.for"))
+                self.assertTrue(TREE_SIZES.sized_tree_path("broad", temp, moist, 5, max_h=3)
+                                .endswith("shrubs_small.for"))
+                self.assertIsNone(TREE_SIZES.sized_tree_path("broad", temp, moist, 3, max_h=2))
+
+    @unittest.skipUnless((XP_FORESTS / "library.txt").is_file(), "X-Plane 12 not installed")
+    def test_stock_shrub_and_ground_mixes_do_not_contain_barberry(self):
+        exports = FOREST_HEIGHTS.read_exports(str(XP_FORESTS / "library.txt"))
+        paths = set(WILD.FORESTS)
+        for band in FOREST_ASSETS.G8_FOREST_PATHS:
+            paths.update(TREE_SIZES.shrub_for_height(band, h) for h in (1, 4, 8))
+        for path in paths:
+            self.assertIn(path, exports)
+            for rel in exports[path].values():
+                text = (XP_FORESTS / rel).read_text(errors="ignore")
+                self.assertFalse("barberry" in text.lower(), rel)
+                if path in WILD.FORESTS:
+                    self.assertLessEqual(FOREST_HEIGHTS.max_tree_height(text), WILD.MAX_HEIGHT_M + 1e-5)
 
     def test_unmeasured_crowns_and_orchards_keep_their_forest(self):
         self.assertIsNone(TREE_SIZES.sized_tree_path("broad", "tmp", "wet", 0.4))

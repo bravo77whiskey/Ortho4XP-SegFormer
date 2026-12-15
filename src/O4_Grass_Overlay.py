@@ -50,6 +50,8 @@ from PIL import Image
 
 import O4_Addon_Orthos as AO
 import O4_Apt_Pavement as APT
+import O4_Approach_Heights as APPROACH
+import O4_Wild_Plants as WILD
 
 VEG_CLASSES = (2, 5, 7)                 # rangeland, tree, agriculture
 SOFT_CLASSES = (0, 1, 3, 255)           # background, bareland, developed, no class (-1 as uint8)
@@ -101,6 +103,7 @@ class GrassSettings:
     varied_tufts: bool = True           # several tuft types in patches (False: the classic tuft)
     two_sided_blades: bool = False      # blade triangles written with both windings
     workers: int = 0                    # 0 = max(2, min(8, cores - 4))
+    wild_plants: bool = False           # XP12 ground vegetation on rough grass
 
     @property
     def _scale(self):
@@ -817,6 +820,16 @@ def _worker_init(cfg):
     _W["roads"] = RoadIndex(cfg.pop("roads_raw"))
     _W.pop("roads_raw", None)
     _W["photo_reader"] = AO.PhotoReader()
+    if cfg["settings"].wild_plants:
+        _W["approaches"] = APPROACH.runway_surfaces(cfg["airports"])
+        _W["strips"] = []
+        for airport in cfg["airports"]:
+            for r in airport.runways:
+                half = APT.STRIP_HALF_WIDTH_M[0 if r.width >= 30 else 1]
+                ring = APT._runway_rect(2 * half, r.lat1, r.lon1, APT.STRIP_END_M,
+                                        r.lat2, r.lon2, APT.STRIP_END_M)
+                if ring:
+                    _W["strips"].append((ring, []))
     cv2.setNumThreads(2)
 
 
@@ -872,10 +885,10 @@ def _pass1(src):
     climate = _climate(0.5 * (lat_n + lat_s), 0.5 * (lon_w + lon_e))
     L = cv2.cvtColor(img.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
     grass, sparse = fused_grass(L, cls, mpp, climate, s.green_chroma)
-    del cls
     # Hard ground: pavement and roads as drawn, never under grass even after
     # the outlines are simplified; the grass keeps pave_buffer_m off it.
     hard = _W["roads"].mask(bbox, h, w)
+    pave = None
     if _W["pavement"]:
         pave = pavement_mask(_W["pavement"], bbox, h, w, mpp, 0)
         hard |= pave
@@ -891,6 +904,17 @@ def _pass1(src):
     sparse &= sel
     if not sel.any():
         return {"skip": None}
+    plants = np.empty((0, 3), np.int32)
+    if s.wild_plants:
+        strips = pavement_mask(_W["strips"], bbox, h, w, mpp, 0)
+        allowed = WILD.clear_ground(sel & ~sparse, hard, strips, pave, mpp)
+        plants = WILD.sites(L, cls, allowed, mpp, zlib.crc32(key.encode()))
+        if len(plants) and _W["approaches"]:
+            y, x = plants[:, :2].T
+            cap = APPROACH.cap_at(_W["approaches"], lons[x], lats[y])
+            plants = plants[cap >= WILD.MAX_HEIGHT_M]
+        del allowed, strips
+    del cls
     S_c = coarse_colour(L, grass, c, hc, wc, s.sigma_m / (mpp * c))
     del L
     sel_c = block_mean(sel, c, hc, wc) > 0
@@ -903,7 +927,7 @@ def _pass1(src):
     # Masks wait on disk for pass 2: a whole tile of them is gigabytes.
     spill = os.path.join(_W["spill_dir"], key + "_grass1.npz")
     np.savez(spill, sel=np.packbits(sel), sparse=np.packbits(sparse), hard=np.packbits(hard), S=vals,
-             sel_c=np.packbits(sel_c))
+             sel_c=np.packbits(sel_c), plants=plants)
     return {"meta": meta, "spill": spill, "sample": sample}
 
 
@@ -1015,7 +1039,22 @@ def _pass2(job):
                     if body:
                         out.write(f"BEGIN_POLYGON {def_offset + k} {den} 2\n" + "".join(body) + "END_POLYGON\n")
                         n_poly += 1
-    return {"text": out.getvalue(), "n_poly": n_poly, "n_pts": n_pts}
+    # Point-mode forests use open windings, one clump per point. Keep the
+    # grass polygons, palette indices and colour sampling entirely independent.
+    plants = z["plants"]
+    for kind in np.unique(plants[:, 2]):
+        y, x = plants[plants[:, 2] == kind, :2].T
+        lons = lon_w + (x + 0.5) * lon_scale
+        lats = inv_merc(ym_n + (y + 0.5) * y_scale)
+        for start in range(0, len(x), MAX_RING_PTS):
+            end = start + MAX_RING_PTS
+            out.write(f"BEGIN_POLYGON {def_offset + len(centres) + kind} {512 + 255} 2\nBEGIN_WINDING\n")
+            for lon, lat in zip(lons[start:end], lats[start:end]):
+                out.write(f"POLYGON_POINT {lon:.7f} {lat:.7f}\n")
+            out.write("END_WINDING\nEND_POLYGON\n")
+            n_poly += 1
+    return {"text": out.getvalue(), "n_poly": n_poly, "n_pts": n_pts + len(plants),
+            "wild_plants": len(plants)}
 
 
 # ── the grass step ───────────────────────────────────────────────────────────
@@ -1230,7 +1269,12 @@ class GrassTile:
             build_texture(centres[i], os.path.join(gdir, f"c{i:02d}.png"), geo.varied)
             write_for(os.path.join(gdir, f"c{i:02d}.for"), f"c{i:02d}.png", i, geo)
             defs.append(f"grass/{name}/c{i:02d}.for")
+        plant_count = sum(p["wild_plants"] for p in parts)
+        if plant_count:
+            defs.extend(WILD.FORESTS)
+            self.log(f"[Grass] {plant_count:,} wild plant sites using X-Plane ground vegetation")
         stats = dict(textures=len(results), polygons=sum(p["n_poly"] for p in parts),
+                     wild_plants=plant_count,
                      points=sum(p["n_pts"] for p in parts),
                      grass_km2=round(sum(r["meta"]["grass_km2"] for r in results), 2),
                      sparse_km2=round(sum(r["meta"]["sparse_km2"] for r in results), 2),

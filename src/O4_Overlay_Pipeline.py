@@ -396,6 +396,7 @@ grass_colour_detail_m = 8.0  # smallest grass colour patch kept apart from its n
 grass_addon_orthos = True   # grass reads the photos scenery packs drape over the ortho
 grass_varied_tufts = True   # several tuft types in patches (False: the classic tuft)
 grass_two_sided_blades = False  # blade triangles written with both windings
+grass_wild_plants = False       # native ground vegetation in patches of rough grass
 
 bld_spacing_m     = 0.0
 bld_close_m       = 30.0
@@ -1129,7 +1130,8 @@ def process_grass_tile(lat, lon, build_dir):
         f"colour_detail_m={float(grass_colour_detail_m)!r}, "
         f"addon_orthos={bool(grass_addon_orthos)!r}, "
         f"varied_tufts={bool(grass_varied_tufts)!r}, "
-        f"two_sided_blades={bool(grass_two_sided_blades)!r}),\n"
+        f"two_sided_blades={bool(grass_two_sided_blades)!r}, "
+        f"wild_plants={bool(grass_wild_plants)!r}),\n"
         f"    reuse_cache        = {not veg_disable_cache!r},\n"
         f")\n"
     )

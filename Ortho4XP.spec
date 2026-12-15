@@ -70,6 +70,7 @@ OVERLAY_MODULES = [
     "O4_Forest_Heights",
     "O4_GPU_Budget",
     "O4_Grass_Overlay",
+    "O4_Wild_Plants",
     "O4_Greenhouse_Map",
     "O4_Height_Model",
     "O4_Height_Priors",

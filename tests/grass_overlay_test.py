@@ -657,7 +657,9 @@ class PipelineWiringTest(unittest.TestCase):
         code, result = self._code(PIPELINE.process_grass_tile)
         self.assertTrue(result)
         self.assertIn("GrassSettings(airport_buffer_m=750.0, full_tile=False, colour_detail_m=8.0, "
-                      "addon_orthos=True, varied_tufts=True, two_sided_blades=False)", code)
+                      "addon_orthos=True, varied_tufts=True, two_sided_blades=False, wild_plants=False)", code)
+        with mock.patch.object(PIPELINE, "grass_wild_plants", True):
+            self.assertIn("wild_plants=True", self._code(PIPELINE.process_grass_tile)[0])
         self.assertIn("GRASS.run(", code)
         self.assertIn("reuse_cache        = True", code)
         self.assertRegex(code, r"out_dsf            = '[^']*yOrtho4XP_Grass_Overlays[^']*\+10\+020\.dsf'")

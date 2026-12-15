@@ -932,6 +932,14 @@ cfg_tile_vars = {
                 "(at RCKH: 55 fps two-sided, 59 fps one-sided). Takes effect "
                 "when the Grass overlay step runs again.",
     },
+    "grass_wild_plants": {
+        "type": bool,
+        "default": False,
+        "short_name": "grass_wild",
+        "hint": "Add small groups of X-Plane 12 tall grasses, weeds and low "
+                "shrubs on mottled green rangeland. Keeps runway strips clear. "
+                "Adds scenery beyond the grass draw distance. Re-run the Grass overlay.",
+    },
     "grass_colour_detail_m": {
         "type": float,
         "default": 8.0,
@@ -1395,6 +1403,7 @@ list_grass_vars = [
     "grass_addon_orthos",
     "grass_varied_tufts",
     "grass_two_sided_blades",
+    "grass_wild_plants",
 ]
 
 # grass_enabled switched grass on inside the vegetation overlay; since grass

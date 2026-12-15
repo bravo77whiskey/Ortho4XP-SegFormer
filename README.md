@@ -3,7 +3,7 @@
 Ortho4XP-SegFormer is a fork of [Ortho4XP](https://github.com/oscarpilote/Ortho4XP),
 the X-Plane scenery generator that builds the base mesh and photo texture layer
 from orthophotos. On top of everything Ortho4XP does, it reads the tile's own
-orthophotos with machine-learning models and generates two extra overlays:
+orthophotos with machine-learning models and generates three extra overlays:
 
 - **Building overlay** (`yOrtho4XP_Bld_Overlays`): buildings detected in the
   imagery are placed as X-Plane objects and facades from the scenery libraries
@@ -14,7 +14,7 @@ orthophotos with machine-learning models and generates two extra overlays:
   broadleaf/conifer leaf-type maps, kept clear of existing buildings and
   (optionally) replacing the forests of lower-priority scenery.
 - **Grass overlay** (`yOrtho4XP_Grass_Overlays`): 3-d grass around airports,
-  coloured from the ortho, built during the vegetation overlay. It is a pack of
+  coloured from the ortho, built with the **Grass overlay** step. It is a pack of
   its own so it can sit above exclusion zones meant for trees: put it above
   `yOrtho4XP_Veg_Overlays` and above any pack whose tree exclusions should
   leave the grass alone.
@@ -78,12 +78,12 @@ install it from a pre-built wheel (`Utils/win` has one for Python 3.13).
 
 1. Build a tile as usual (Assemble vector data, Triangulate, Draw masks,
    Build Imagery/DSF). The overlays read that tile's textures.
-2. Click **Building Overlay** and/or **Vegetation Overlay**. In the Tiles
-   Collection window the same two steps can be ticked for batch builds, and
-   interrupted batches can be resumed.
-3. Tune the overlays in the configuration window: settings starting with
-   `bld_` drive the building overlay, `veg_` the vegetation overlay and
-   `segformer_` the landcover inference shared by both.
+2. Run **Building Overlay**, **Vegetation Overlay** or **Grass Overlay**.
+   You can also select these steps in the Tiles Collection window for
+   batch builds and resume interrupted batches.
+3. In the configuration window, look for `bld_`, `veg_` and `grass_` settings
+   for the respective overlays. The `segformer_` settings control shared
+   landcover inference.
 
 Inference results are cached per texture under `Overlay_cache/`, so changing
 placement settings and regenerating is fast. Installs that already have an
@@ -97,6 +97,25 @@ Optional features with their own documentation:
 - [Tile vegetation replacement](docs/tile_vegetation_replacement.md): remove
   the trees other scenery draws over a tile so only the generated forests
   remain, with verified backups and restore.
+
+### Wild plants
+
+Enable `grass_wild_plants` and run **Grass overlay** again to add groups of
+tall grass, weeds and small shrubs. The option is off by default. It references
+six X-Plane 12 ground mixes, including dry grass with occasional small stones.
+They use the simulator's foliage and draw distances, so dense patches can
+add rendering cost. Turn it off and rerun the same step to remove them.
+
+The detector looks for uneven green rangeland in the photo. Near trees,
+groups can have a leafy centre with smaller shrubs and grass around it.
+Smooth lawns, runway strips, road and pavement clearances, mapped crops
+and imagery coarser than 2.6 metres per pixel are excluded. The grass
+coverage settings still apply. A tight airport boundary may contain no
+suitable patches.
+
+The separate **Vegetation overlay** step avoids the hot, dry shrub mixes
+that include burgundy barberry. Rebuild that overlay to update older tiles.
+Seasonal colour changes still apply.
 
 ### Models
 

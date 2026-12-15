@@ -10,7 +10,7 @@ The species come from the canopy layer of X-Plane's own forest for the
 tree family (broad / coni / mixed) and climate band at the tree, so every
 climate gets trees X-Plane itself plants there. Below the smallest size of
 those species a tree becomes a shrub: X-Plane's deciduous or pine shrubs, or
-in hot climates the band's own shrub forest (``lib/g8/shrb_*``).
+in humid tropical climates the band's own shrub forest (``lib/g8/shrb_*``).
 """
 
 from __future__ import annotations
@@ -102,7 +102,7 @@ SHRUB_FLOOR_M = 1.0
 MIN_TREE_ASSET_M = 5.0
 
 # Bump when the tables or the rule change: part of the polygon cache key.
-SIGNATURE = "tree-sizes-v3"
+SIGNATURE = "tree-sizes-v4"
 
 # Below this the canopy network did not see a tree at the crown (SegFormer
 # rows, height-gated SegFormer trees): the tree keeps the forest it had.
@@ -121,16 +121,25 @@ def band_of_path(path):
     return match.groups() if match else None
 
 
+def _tropical_shrubs(temp, moist):
+    # Both dry and semi-dry XP12 tropical mixes include burgundy barberry
+    # among the green shrubs. Use the two comparable green sizes (up to
+    # 6 m) for both area forests and single crowns in those bands.
+    if moist in ("dry", "sdry"):
+        return None, SIZED_SPECIES["shrub"][:2]
+    return f"lib/g8/shrb_{temp}_{moist}.for", ()
+
+
 def _shrub_sizes(path):
     """(tropical shrub forest or None, sized shrubs) for a tree polygon of forest ``path``.
 
-    Hot bands take their own shrub forest (lib/g8/shrb_*); elsewhere conifer
+    Humid hot bands take their own shrub forest (lib/g8/shrb_*); elsewhere conifer
     forests take X-Plane's pine shrubs and the rest its deciduous shrubs.
     """
     m = _G8_ANY_RE.match(str(path or "").replace("\\", "/"))
     family, temp, moist = m.groups() if m else ("broad", None, None)
     if temp in _TROPICAL:
-        return f"lib/g8/shrb_{temp}_{moist}.for", ()
+        return _tropical_shrubs(temp, moist)
     return None, SIZED_SPECIES["pine_shrub" if family == "coni" else "shrub"]
 
 
@@ -180,7 +189,7 @@ def sized_tree_path(family, temp, moist, height, rng=None, max_h=None):
 
     None when the family has no sized species in that band; the caller keeps
     its forest path. In hot bands, trees shorter than the smallest sized
-    species take the band's own shrub forest. With ``max_h`` only sizes
+    species take the band's green shrubs. With ``max_h`` only sizes
     whose tallest tree is at most that tall qualify (None when none does).
     """
     if family not in ("broad", "coni", "mixed") or height < MIN_MEASURED_H_M:
@@ -193,9 +202,13 @@ def sized_tree_path(family, temp, moist, height, rng=None, max_h=None):
     if temp in _TROPICAL:
         smallest = min(SIZED_SPECIES[s][0][1] for s in pool)
         if height < smallest - SPECIES_TOLERANCE_M:
+            tropical, sizes = _tropical_shrubs(temp, moist)
+            if sizes:
+                fits = [s for s in sizes if max_h is None or s[2] <= max_h + 1e-6]
+                return min(fits, key=lambda s: _size_miss(height, s[1], s[2]))[0] if fits else None
             if max_h is not None and max_h < TROPICAL_SHRUB_MAX_M:
                 return None
-            return f"lib/g8/shrb_{temp}_{moist}.for"
+            return tropical
     else:
         pool = pool + _SHRUB_BY_FAMILY[family]
     best = {}
