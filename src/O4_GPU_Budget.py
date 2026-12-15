@@ -42,7 +42,9 @@ DEFAULT_NEED_MB = {
     "segformer": 2816,
     "yolo": 2304,
     "stock-yolo": 2816,
+    "stock-dior": 768,
     "heightnet": 2048,
+    "canopy": 1792,
     "colour fit": 6144,
     "colour": 2048,
     "load": 768,
@@ -50,11 +52,12 @@ DEFAULT_NEED_MB = {
 FALLBACK_NEED_MB = 1536
 SLACK = 1.10                # on top of the estimate: fragmentation, new kernels
 SLACK_MB = 128
-POLL_S = 0.25
+POLL_S = 0.05
 ANNOUNCE_S = 2.0            # say we are waiting once it lasts this long
 HOPELESS_S = 15.0           # nothing else running for this long: memory will not come
 LOW_WATER_MB = 1024         # after a step, hand the cache back when free gets this close
 WATCH_S = 1.0
+WATCH_PUBLISH_S = 5.0       # throttle idle watcher ledger writes when nothing changed
 STALE_S = 12 * 3600         # a booking this old belongs to a hung process
 WAIT_STALE_S = 10.0
 GIVE_BACK_S = 2.0           # time the watchers get to return their caches
@@ -66,7 +69,16 @@ _active = {}                # token -> grant (bytes), this process
 _local_taint = set()        # tokens that overlapped another step of this process
 _cap_base = 0
 _process_limit = None       # optional per-process cap (bytes), e.g. SegFormer's setting
-_state = {"torch": None, "checked": False, "off": False, "watcher": False, "paths": None}
+_state = {
+    "torch": None,
+    "checked": False,
+    "off": False,
+    "watcher": False,
+    "paths": None,
+    "total_mem": None,
+    "last_fraction": None,
+    "last_publish": 0.0,
+}
 _tokens = iter(range(1, 1 << 62))
 _floors = {}                # label -> booking an OOM showed is needed, this process
 
@@ -311,9 +323,15 @@ def _apply_cap(torch, cap_bytes):
     if torch is None:
         return
     limits = [b for b in (cap_bytes, _process_limit) if b]
-    total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+    total = _state.get("total_mem")
+    if total is None:
+        total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+        _state["total_mem"] = total
     fraction = 1.0 if not limits else max(1e-3, min(1.0, min(limits) / float(total)))
+    if _state.get("last_fraction") == fraction:
+        return
     torch.cuda.set_per_process_memory_fraction(fraction)
+    _state["last_fraction"] = fraction
 
 
 def _refresh_cap(torch):
@@ -437,13 +455,19 @@ def _release(torch, token, measuring, alloc0):
             if label and used is not None and used > int(led["need"].get(label, 0)):
                 led["need"][label] = int(used)
             waiters = any(_pid_of(k) != os.getpid() for k in led["waiting"])
+            _publish(led, torch)
+            _state["last_publish"] = time.monotonic()
         _refresh_cap(torch)
+        emptied = False
         if not _active:
             free = card_free_bytes()
             if waiters or free < reserve_bytes() + LOW_WATER_MB * MB:
                 torch.cuda.empty_cache()
-        with _ledger() as led:
-            _publish(led, torch)
+                emptied = True
+        if emptied:
+            with _ledger() as led:
+                _publish(led, torch)
+                _state["last_publish"] = time.monotonic()
     _start_watcher(torch)
 
 
@@ -526,10 +550,18 @@ def _start_watcher(torch):
                     if _active:
                         continue
                     spare = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+                    now_m = time.monotonic()
+                    need_publish = (now_m - _state.get("last_publish", 0.0)) >= WATCH_PUBLISH_S
+                    if spare < 64 * MB and not need_publish:
+                        continue
                     with _ledger() as led:
                         if spare >= 64 * MB and any(_pid_of(k) != pid for k in led["waiting"]):
                             torch.cuda.empty_cache()
-                        _publish(led, torch)
+                            _publish(led, torch)
+                            _state["last_publish"] = time.monotonic()
+                        elif need_publish:
+                            _publish(led, torch)
+                            _state["last_publish"] = time.monotonic()
             except Exception:
                 pass
 

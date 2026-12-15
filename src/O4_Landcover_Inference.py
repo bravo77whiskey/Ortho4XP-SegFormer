@@ -191,7 +191,9 @@ def _load_dds(path):
     """
     from PIL import Image
     with Image.open(path) as img:
-        arr = np.array(img.convert("RGB"), dtype=np.uint8)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        arr = np.array(img, dtype=np.uint8)
     return arr
 
 
@@ -438,8 +440,8 @@ class _TensorRTSegformer:
         return self
 
 
-def _tensorrt_model(model):
-    """TensorRT stand-in for the freshly loaded fp32 ``model``, or None."""
+def _tensorrt_model(config, load_torch_model):
+    """TensorRT stand-in for SegFormer using ``config`` (and lazy weight loader), or None."""
     import torch
     import O4_TensorRT as TRT
 
@@ -454,18 +456,19 @@ def _tensorrt_model(model):
             return self.m(pixel_values=x).logits
 
     def export(path):
+        model = load_torch_model()
         torch.onnx.export(Logits(model).eval(), torch.randn(_TRT_BATCH, 3, P, P), path,
                           input_names=["pixel_values"], output_names=["logits"],
                           opset_version=17, dynamo=False)
 
-    source = (f"{_MODEL_VEG_REPO}@{getattr(model.config, '_commit_hash', None)}"
+    source = (f"{_MODEL_VEG_REPO}@{getattr(config, '_commit_hash', None)}"
               f"|{_TRT_BATCH}x3x{P}x{P}")
     runner = TRT.engine("segformer_landcover", source, export, half_io=True)
     if runner is None:
         return None
     _set_cuda_backend_flags(torch)
     print("[SegFormer] Running through TensorRT (fp16 engine).")
-    return _TensorRTSegformer(runner, model.config)
+    return _TensorRTSegformer(runner, config)
 
 
 def load_vegetation_model(device=None):
@@ -476,7 +479,11 @@ def load_vegetation_model(device=None):
     global _model_veg, _processor_veg
     if remote_client is not None:
         return RemoteModelHandle('veg'), None, device
-    from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
+    from transformers import (
+        SegformerConfig,
+        SegformerForSemanticSegmentation,
+        SegformerImageProcessor,
+    )
 
     device = _get_device(device)
     if _model_veg is not None:
@@ -490,9 +497,23 @@ def load_vegetation_model(device=None):
         image_mean=[0.485, 0.456, 0.406],
         image_std=[0.229, 0.224, 0.225],
     )
-    model = SegformerForSemanticSegmentation.from_pretrained(_MODEL_VEG_REPO)
-    _model_veg = _tensorrt_model(model) if device.type == 'cuda' else None
+    loaded_torch = [None]
+
+    def _load_torch():
+        if loaded_torch[0] is None:
+            loaded_torch[0] = SegformerForSemanticSegmentation.from_pretrained(_MODEL_VEG_REPO)
+        return loaded_torch[0]
+
+    if device.type == 'cuda':
+        try:
+            config = SegformerConfig.from_pretrained(_MODEL_VEG_REPO)
+        except Exception:
+            config = _load_torch().config
+        _model_veg = _tensorrt_model(config, _load_torch)
+    else:
+        _model_veg = None
     if _model_veg is None:
+        model = _load_torch()
         if device.type == 'cuda':
             model = model.half()
         with GPUB.step("load segformer"):
@@ -555,7 +576,8 @@ def _autotune_batch_size(model, device, sample_patch, max_batch_size, patch_size
     return max_batch_size
 
 
-def run_inference(model, device, img_rgb, processor=None, tree_support=False, tree_prob=False):
+def run_inference(model, device, img_rgb, processor=None, tree_support=False,
+                  tree_prob=False, skip_patch=None):
     """
     Run patch-wise inference on a full-resolution RGB image.
 
@@ -569,6 +591,10 @@ def run_inference(model, device, img_rgb, processor=None, tree_support=False, tr
     Patches are grouped into batches sized to available GPU VRAM for throughput.
     The model is run in its native dtype (FP16 on CUDA, FP32 on CPU).
 
+    ``skip_patch``, if given, is ``(row, col, ph, pw) -> bool``; patches where it
+    returns True are omitted (their pixels come back as -1 unless covered by an
+    overlapping unskipped patch).
+
     Returns a (H, W) class-index array; with ``tree_support`` a tuple of that
     array and the boolean tree-support mask (None when inferred remotely).
     With ``tree_prob`` a tuple of (class map, tree-support mask or None, P(tree)
@@ -580,12 +606,13 @@ def run_inference(model, device, img_rgb, processor=None, tree_support=False, tr
             return cls_map, None, None
         return (cls_map, None) if tree_support else cls_map
     if getattr(device, 'type', None) != 'cuda':
-        return _run_inference(model, device, img_rgb, processor, tree_support, tree_prob)
+        return _run_inference(model, device, img_rgb, processor, tree_support,
+                              tree_prob, skip_patch=skip_patch)
     # the engine needs far less VRAM than the torch model; a label of its own
     # keeps the torch measurement from booking for it
     label = "segformer trt" if isinstance(model, _TensorRTSegformer) else "segformer"
     return GPUB.call(label, _run_inference, model, device, img_rgb,
-                     processor, tree_support, tree_prob)
+                     processor, tree_support, tree_prob, skip_patch)
 
 
 def run_inference_downscaled(model, device, img_rgb, processor=None,
@@ -622,7 +649,8 @@ def _tree_prob_uint8(prob):
     return np.clip(small * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
 
-def _run_inference(model, device, img_rgb, processor, tree_support, tree_prob=False):
+def _run_inference(model, device, img_rgb, processor, tree_support,
+                   tree_prob=False, skip_patch=None):
     import torch
     import torch.nn.functional as F
     from PIL import Image as _Image
@@ -647,13 +675,26 @@ def _run_inference(model, device, img_rgb, processor, tree_support, tree_prob=Fa
 
     batch_size = _infer_batch_size(device, P, num_classes)
 
-    # Pre-allocate a contiguous uint8 batch buffer — filled in-place each iteration
-    # so we avoid per-batch list appends and np.stack allocations.
-    _buf = np.empty((batch_size, P, P, 3), dtype=np.uint8)
+    def _alloc_host_buf(bsize):
+        if device.type == 'cuda':
+            try:
+                t = torch.empty((bsize, P, P, 3), dtype=torch.uint8, pin_memory=True)
+                return t, t.numpy(), True
+            except Exception:
+                pass
+        arr = np.empty((bsize, P, P, 3), dtype=np.uint8)
+        return torch.from_numpy(arr), arr, False
+
+    # Pre-allocate two contiguous (pinned on CUDA) uint8 batch buffers and swap
+    # them per flush with a CUDA event so async H2D transfers never race with
+    # CPU writes for the next batch.
+    _bufs = [_alloc_host_buf(batch_size), _alloc_host_buf(batch_size)]
+    _buf_events = [torch.cuda.Event() if device.type == 'cuda' else None for _ in range(2)]
+    _buf_idx = 0
+    _buf_t, _buf, _buf_pinned = _bufs[0]
 
     # GPU-side ImageNet normalisation constants (float16) — allocated once here so
-    # the forward path does a single fused GPU operation instead of calling the
-    # SegformerImageProcessor (which allocates float32 on CPU then transfers).
+    # the forward path does in-place GPU ops instead of SegformerImageProcessor.
     if device.type == 'cuda':
         try:
             torch.backends.cudnn.benchmark = True
@@ -692,16 +733,28 @@ def _run_inference(model, device, img_rgb, processor, tree_support, tree_prob=Fa
 
     def _flush(n, meta):
         """Forward-pass one batch; accumulate soft probabilities."""
+        nonlocal _buf_idx, _buf_t, _buf, _buf_pinned
         if n == 0:
             return
-        # uint8 numpy → GPU float16 → normalize (no PIL, no CPU float32 allocation)
-        t = torch.from_numpy(_buf[:n]).permute(0, 3, 1, 2)  # (B,3,P,P) uint8
+        cur_idx = _buf_idx
+        cur_t, _cur_arr, cur_pinned = _bufs[cur_idx]
         if device.type == 'cuda':
-            t = t.to(device=device, dtype=torch.float16)     # one transfer: uint8→GPU float16
-            t = (t / 255.0 - _gpu_mean) / _gpu_std
+            # Contiguous uint8 H2D transfer, then permute + cast + normalize in-place on GPU.
+            t = cur_t[:n].to(device=device, non_blocking=cur_pinned)
+            if _buf_events[cur_idx] is not None:
+                _buf_events[cur_idx].record()
+            # Swap to the other host buffer and ensure its previous H2D finished
+            # before the caller writes the next batch into it.
+            next_idx = 1 - cur_idx
+            if _buf_events[next_idx] is not None:
+                _buf_events[next_idx].synchronize()
+            _buf_idx = next_idx
+            _buf_t, _buf, _buf_pinned = _bufs[next_idx]
+            t = t.permute(0, 3, 1, 2).to(dtype=torch.float16)
+            t.div_(255.0).sub_(_gpu_mean).div_(_gpu_std)
             t = _prepare_cuda_inference_tensor(t, torch)
         else:
-            t = t.to(dtype=torch.float32) / 255.0
+            t = cur_t[:n].permute(0, 3, 1, 2).to(dtype=torch.float32) / 255.0
             t = (t - _cpu_mean) / _cpu_std
         if _should_use_cuda_amp(device):
             with torch.autocast(device_type='cuda', dtype=torch.float16):
@@ -715,16 +768,22 @@ def _run_inference(model, device, img_rgb, processor, tree_support, tree_prob=Fa
                                    mode="bilinear", align_corners=False)
             probs  = torch.softmax(up, dim=1)
         if _gpu_accum_enabled:
-            for i, (row, col, ph, pw, resized) in enumerate(meta):
-                p = probs[i]
-                if resized:
-                    p = F.interpolate(p.unsqueeze(0), size=(ph, pw),
-                                      mode="bilinear", align_corners=False).squeeze(0)
-                    w_crop = _win_gpu[:ph, :pw]
-                else:
-                    w_crop = _win_gpu
-                _accum_gpu[:, row:row + ph, col:col + pw].add_(p * w_crop)
-                _wt_sum_gpu[row:row + ph, col:col + pw].add_(w_crop)
+            if not any(r for _, _, _, _, r in meta):
+                probs.mul_(_win_gpu)
+                for i, (row, col, ph, pw, _resized) in enumerate(meta):
+                    _accum_gpu[:, row:row + ph, col:col + pw].add_(probs[i])
+                    _wt_sum_gpu[row:row + ph, col:col + pw].add_(_win_gpu)
+            else:
+                for i, (row, col, ph, pw, resized) in enumerate(meta):
+                    p = probs[i]
+                    if resized:
+                        p = F.interpolate(p.unsqueeze(0), size=(ph, pw),
+                                          mode="bilinear", align_corners=False).squeeze(0)
+                        w_crop = _win_gpu[:ph, :pw]
+                    else:
+                        w_crop = _win_gpu
+                    _accum_gpu[:, row:row + ph, col:col + pw].add_(p * w_crop)
+                    _wt_sum_gpu[row:row + ph, col:col + pw].add_(w_crop)
         else:
             probs_np = probs.cpu().to(torch.float16).numpy()  # (B,C,P,P) float16
             for i, (row, col, ph, pw, resized) in enumerate(meta):
@@ -749,7 +808,9 @@ def _run_inference(model, device, img_rgb, processor, tree_support, tree_prob=Fa
         )
         if tuned_batch_size != batch_size:
             batch_size = tuned_batch_size
-            _buf = np.empty((batch_size, P, P, 3), dtype=np.uint8)
+            _bufs = [_alloc_host_buf(batch_size), _alloc_host_buf(batch_size)]
+            _buf_idx = 0
+            _buf_t, _buf, _buf_pinned = _bufs[0]
     else:
         _print_batch_size_once(f"[SegFormer] Inference batch size: {batch_size}")
 
@@ -762,6 +823,8 @@ def _run_inference(model, device, img_rgb, processor, tree_support, tree_prob=Fa
                 patch = img_rgb[row:row + P, col:col + P]
                 ph, pw = patch.shape[:2]
                 if ph < 16 or pw < 16:
+                    continue
+                if skip_patch is not None and skip_patch(row, col, ph, pw):
                     continue
                 resized = ph < P or pw < P
                 if resized:
@@ -779,7 +842,9 @@ def _run_inference(model, device, img_rgb, processor, tree_support, tree_prob=Fa
 
     if _gpu_accum_enabled:
         _wt_sum_gpu.clamp_(min=1e-4)
-        avg = _accum_gpu / _wt_sum_gpu.unsqueeze(0)
+        # In-place divide avoids allocating a second (C, H, W) tensor (+1.2 GB on 2x pass).
+        _accum_gpu.div_(_wt_sum_gpu.unsqueeze(0))
+        avg = _accum_gpu
         max_prob, cls_map = avg.max(dim=0)
         out = torch.where(
             max_prob >= segformer_confidence_threshold,
@@ -796,7 +861,17 @@ def _run_inference(model, device, img_rgb, processor, tree_support, tree_prob=Fa
                    & ((cls_map == CLASS_RANGELAND) | (cls_map == CLASS_WATER)))
             ).cpu().numpy()
         if tree_prob:
-            return out, weak, _tree_prob_uint8(avg[CLASS_TREE].float().cpu().numpy())
+            if H >= TREE_PROB_SHRINK and W >= TREE_PROB_SHRINK and (H % TREE_PROB_SHRINK == 0) and (W % TREE_PROB_SHRINK == 0):
+                shrunk = F.avg_pool2d(
+                    avg[CLASS_TREE].float().unsqueeze(0).unsqueeze(0),
+                    kernel_size=TREE_PROB_SHRINK,
+                    stride=TREE_PROB_SHRINK,
+                ).squeeze(0).squeeze(0)
+                prob_u8 = (shrunk.mul_(255.0).add_(0.5).clamp_(0.0, 255.0)
+                           .to(torch.uint8).cpu().numpy())
+            else:
+                prob_u8 = _tree_prob_uint8(avg[CLASS_TREE].float().cpu().numpy())
+            return out, weak, prob_u8
         return out, weak
 
     wt_sum = np.maximum(wt_sum, np.float16(1e-4))  # avoid div-by-zero; stay float16

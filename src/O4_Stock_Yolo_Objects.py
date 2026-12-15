@@ -1335,31 +1335,75 @@ def run_stock_yolo_pass(
                     del results
                 del crop_bgr
         else:
-            for batch in _iter_yolo_crop_batches(image, int(stride), effective_batch, skip_rects_px):
-                offsets = [(ox, oy) for ox, oy, _ in batch]
-                crops = [np.ascontiguousarray(crop[..., ::-1]) for _, _, crop in batch]
-                with torch.inference_mode():
-                    results = model.predict(
-                        source=crops,
-                        imgsz=int(imgsz),
-                        conf=float(conf),
-                        iou=float(iou),
-                        max_det=int(max_det),
-                        device=device,
-                        verbose=False,
-                        stream=True,
-                        **predict_options,
-                        batch=effective_batch,
-                    )
-                    for (ox, oy), r in zip(offsets, results):
-                        _consume_result(res, r, ox, oy)
-                    del results, crops, offsets
+            stride_i = int(stride)
+            imgsz_i = int(imgsz)
+            use_gpu_tensor = (
+                str(device) != "cpu"
+                and torch.cuda.is_available()
+                and type(model).__module__.startswith("ultralytics")
+                and image.ndim == 3 and image.shape[2] == 3
+                and img_h % imgsz_i == 0 and img_w % imgsz_i == 0
+                and stride_i == imgsz_i
+            )
+            if use_gpu_tensor:
+                coords = [
+                    (ox, oy)
+                    for oy in range(0, img_h, stride_i)
+                    for ox in range(0, img_w, stride_i)
+                    if not (skip_rects_px and _crop_skipped(ox, oy, stride_i, img_w, img_h, skip_rects_px))
+                ]
+                if coords:
+                    crop_dtype = torch.float16 if predict_options.get("half") else torch.float32
+                    with torch.inference_mode():
+                        tex_gpu = torch.from_numpy(np.ascontiguousarray(image)).to("cuda")
+                        for b0 in range(0, len(coords), effective_batch):
+                            offsets = coords[b0:b0 + effective_batch]
+                            batch_t = torch.stack([
+                                tex_gpu[oy:oy + imgsz_i, ox:ox + imgsz_i]
+                                for ox, oy in offsets
+                            ]).permute(0, 3, 1, 2).contiguous().to(dtype=crop_dtype).div_(255.0)
+                            results = model.predict(
+                                source=batch_t,
+                                imgsz=imgsz_i,
+                                conf=float(conf),
+                                iou=float(iou),
+                                max_det=int(max_det),
+                                device=device,
+                                verbose=False,
+                                stream=False,
+                                **predict_options,
+                            )
+                            for (ox, oy), r in zip(offsets, results):
+                                _consume_result(res, r, ox, oy)
+                            del results, batch_t
+                        del tex_gpu
+            else:
+                for batch in _iter_yolo_crop_batches(image, stride_i, effective_batch, skip_rects_px):
+                    offsets = [(ox, oy) for ox, oy, _ in batch]
+                    crops = [np.ascontiguousarray(crop[..., ::-1]) for _, _, crop in batch]
+                    with torch.inference_mode():
+                        results = model.predict(
+                            source=crops,
+                            imgsz=imgsz_i,
+                            conf=float(conf),
+                            iou=float(iou),
+                            max_det=int(max_det),
+                            device=device,
+                            verbose=False,
+                            stream=True,
+                            **predict_options,
+                            batch=effective_batch,
+                        )
+                        for (ox, oy), r in zip(offsets, results):
+                            _consume_result(res, r, ox, oy)
+                        del results, crops, offsets
         return res
 
     def _detect_admitted(effective_batch):
         if str(device) == "cpu" or not torch.cuda.is_available():
             return _detect(effective_batch)
-        return GPUB.call(f"stock-yolo b{effective_batch}", _detect, effective_batch)
+        tag = "stock-dior" if class_offset == DIOR_CLASS_OFFSET else "stock-yolo"
+        return GPUB.call(f"{tag} b{effective_batch}", _detect, effective_batch)
 
     batch_size = max(1, int(batch_size or 1))
     try:

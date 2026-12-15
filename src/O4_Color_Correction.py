@@ -714,30 +714,31 @@ class Group(object):
             ref[sy0 - ry0:sy1 - ry0, sx0 - rx0:sx1 - rx0] = img[sy0 - py:sy1 - py, sx0 - px:sx1 - px]
         self.ref = ref
 
-    def reference_stats(self):
+    def reference_stats(self, need_detail=True):
         """Coarse Lab of the reference and its local detail, in row strips."""
         k = 2 ** (REF_ZL - COARSE_ZL)
         H, W = self.ref.shape[:2]
         R = np.zeros((3, H // k, W // k), np.float32)
-        rdet = np.zeros((H // k, W // k), np.float32)
+        rdet = np.zeros((H // k, W // k), np.float32) if need_detail else None
         step = 2048
         for y in range(0, H, step):
-            y0, y1 = max(0, y - k), min(H, y + step + k)
+            y0, y1 = (max(0, y - k), min(H, y + step + k)) if need_detail else (y, min(H, y + step))
             r = torch.from_numpy(self.ref[y0:y1].copy()).to(_dev()).permute(2, 0, 1).float()
-            core = r[:, y - y0:y - y0 + min(step, H - y)]
+            core = r[:, y - y0:y - y0 + min(step, H - y)] if need_detail else r
             R[:, y // k:(y + core.shape[1]) // k] = _np(_cv_lab(torch.round(F.avg_pool2d(core[None], k)[0])))
-            rl = srgb_to_lab(r / 255.0)[0][None, None]
-            pad = F.pad(rl, (k, k, 0, 0), mode="reflect")
-            top = k if y0 == 0 else 0
-            bot = k if y1 == H else 0
-            if top or bot:
-                pad = F.pad(pad, (0, 0, top, bot), mode="reflect")
-            rm = F.avg_pool2d(pad, 2 * k + 1, stride=1)
-            rv = (F.avg_pool2d(pad * pad, 2 * k + 1, stride=1) - rm * rm).clamp_min(0)
-            off = (y - y0) - (k - top)
-            rv = rv[:, :, off:off + core.shape[1]]
-            rdet[y // k:(y + core.shape[1]) // k] = _np(torch.sqrt(F.avg_pool2d(rv, k)[0, 0]))
-        return torch.from_numpy(R).to(_dev()), torch.from_numpy(rdet).to(_dev())
+            if need_detail:
+                rl = srgb_to_lab(r / 255.0)[0][None, None]
+                pad = F.pad(rl, (k, k, 0, 0), mode="reflect")
+                top = k if y0 == 0 else 0
+                bot = k if y1 == H else 0
+                if top or bot:
+                    pad = F.pad(pad, (0, 0, top, bot), mode="reflect")
+                rm = F.avg_pool2d(pad, 2 * k + 1, stride=1)
+                rv = (F.avg_pool2d(pad * pad, 2 * k + 1, stride=1) - rm * rm).clamp_min(0)
+                off = (y - y0) - (k - top)
+                rv = rv[:, :, off:off + core.shape[1]]
+                rdet[y // k:(y + core.shape[1]) // k] = _np(torch.sqrt(F.avg_pool2d(rv, k)[0, 0]))
+        return torch.from_numpy(R).to(_dev()), (torch.from_numpy(rdet).to(_dev()) if need_detail else None)
 
     # --- ortho ----------------------------------------------------------
     def ortho_stats(self):
@@ -905,7 +906,7 @@ class Group(object):
         Rc = R
         if self.calibration:
             self.ref = calibrate_rgb(self.ref, self.calibration)
-            Rc, _ = self.reference_stats()
+            Rc, _ = self.reference_stats(need_detail=False)
         fields = fit_any(O, Rc, valid, self.px_m, mode, excl)
         self.cloudy = clouds and any(a.max() > 0.02 for a in self.alpha.values())
         if self.cloudy and mode is P:
@@ -1193,14 +1194,18 @@ def _apply_group(job, gj, workers):
     def one(item):
         tx, ty, src, out_dds = item["tx"], item["ty"], item["src"], item["dds"]
         mark = (tag, version, item["flags"])
-        rgb = np.array(Image.open(src).convert("RGB"))
-        alt = None
-        if item["fill"] and (tx, ty) in fill_tex and os.path.isfile(alt_paths.get((tx, ty), "")):
-            alt = np.array(Image.open(alt_paths[(tx, ty)]).convert("RGB"))
-        if not item["correct"] and alt is None and item["stamp_only"] and os.path.isfile(out_dds):
+        alt_path = alt_paths.get((tx, ty), "") if (item["fill"] and (tx, ty) in fill_tex) else ""
+        has_alt = bool(alt_path and os.path.isfile(alt_path))
+        if not item["correct"] and not has_alt and item["stamp_only"] and os.path.isfile(out_dds):
             # Colours kept and nothing to fill: the DDS already is the result.
             _stamp(out_dds, mark)
             return [tx, ty, gj["zl"], gj["provider"]]
+        with Image.open(src) as _im:
+            rgb = np.array(_im if _im.mode == "RGB" else _im.convert("RGB"))
+        alt = None
+        if has_alt:
+            with Image.open(alt_path) as _aim:
+                alt = np.array(_aim if _aim.mode == "RGB" else _aim.convert("RGB"))
 
         def on_gpu():
             with torch.no_grad():

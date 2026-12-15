@@ -495,19 +495,28 @@ def asset_roof_color_distance(asset, target):
     if not target or not asset or not asset.get("roof_color_complete"):
         return None
     target_family = target.get("family")
-    target_lab = np.asarray(target.get("lab", ()), dtype=np.float64)
+    raw_target = target.get("lab")
     variants = asset.get("roof_color_variants") or ()
-    if target_lab.shape != (3,) or not variants:
+    if not raw_target or len(raw_target) != 3 or not variants:
         return None
-    distances = []
+    tl, ta, tb = float(raw_target[0]), float(raw_target[1]), float(raw_target[2])
+    worst = -1.0
     for variant in variants:
         if variant.get("family") != target_family:
             return None
-        variant_lab = np.asarray(variant.get("lab", ()), dtype=np.float64)
-        if variant_lab.shape != (3,) or not np.all(np.isfinite(variant_lab)):
+        vlab = variant.get("lab")
+        if not vlab or len(vlab) != 3:
             return None
-        distances.append(float(np.linalg.norm(variant_lab - target_lab)))
-    return max(distances) if distances else None
+        vl, va, vb = float(vlab[0]), float(vlab[1]), float(vlab[2])
+        if not (math.isfinite(vl) and math.isfinite(va) and math.isfinite(vb)):
+            return None
+        dl = vl - tl
+        da = va - ta
+        db = vb - tb
+        dist = math.sqrt(dl * dl + da * da + db * db)
+        if dist > worst:
+            worst = dist
+    return worst if worst >= 0.0 else None
 
 
 def color_assets_by_family(asset_pools):

@@ -93,37 +93,43 @@ def group_pieces(pieces):
         return i
 
     max_px_g = max(p.px_g for p in pieces)
-    for i, piece in enumerate(pieces):
-        grown = polys[i].buffer(SEAM_TOUCH_PX * max_px_g)
-        for j in tree.query(grown):
-            j = int(j)
-            if j <= i:
-                continue
-            other = pieces[j]
-            # A few pixels of slack at the coarser of the two textures.
-            slack = SEAM_TOUCH_PX * max(piece.px_g, other.px_g)
-            if polys[i].distance(polys[j]) > slack:
-                continue
-            for a, c, side, kind in piece.lines_g:
-                if any(
-                    oa == a and oside == -side and abs(oc - c) <= slack
-                    for oa, oc, oside, _ok in other.lines_g
-                ):
-                    ri, rj = find(i), find(j)
-                    if ri != rj:
-                        parent[rj] = ri
-                    link_kind[(i, j)] = kind
-                    break
+    max_slack = SEAM_TOUCH_PX * max_px_g
+    # Shapely 2 vectorized dwithin query avoids allocating N GEOS .buffer()
+    # polygons and filters pairs in C before Python seam checks.
+    pair_i, pair_j = tree.query(polys, predicate="dwithin", distance=max_slack)
+    for idx in range(len(pair_i)):
+        i = int(pair_i[idx])
+        j = int(pair_j[idx])
+        if j <= i:
+            continue
+        piece = pieces[i]
+        other = pieces[j]
+        # A few pixels of slack at the coarser of the two textures.
+        slack = SEAM_TOUCH_PX * max(piece.px_g, other.px_g)
+        if slack < max_slack and polys[i].distance(polys[j]) > slack:
+            continue
+        for a, c, side, kind in piece.lines_g:
+            if any(
+                oa == a and oside == -side and abs(oc - c) <= slack
+                for oa, oc, oside, _ok in other.lines_g
+            ):
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[rj] = ri
+                link_kind[(i, j)] = kind
+                break
     groups = {}
     for i in range(len(pieces)):
         groups.setdefault(find(i), []).append(i)
+    root_kinds = {}
+    for (a, _b), kind in link_kind.items():
+        root_kinds.setdefault(find(a), set()).add(kind)
     drop, counts = [], {}
-    for members in groups.values():
+    for root, members in groups.items():
         if len(members) < 2:
             continue
         keep = max(members, key=lambda k: (pieces[k].area_m2, -k))
-        member_set = set(members)
-        kinds = {kind for (a, b), kind in link_kind.items() if a in member_set}
+        kinds = root_kinds.get(root, ())
         label = "texture" if "texture" in kinds else "window"
         for k in members:
             if k != keep:

@@ -132,6 +132,7 @@ def land_textures(build_dir):
     """Texture names of the land .ter files that use our material map, whose map exists."""
     ter_dir, tex_dir = os.path.join(build_dir, "terrain"), os.path.join(build_dir, "textures")
     out = []
+    seen = set()
     if not os.path.isdir(ter_dir):
         return out
     for name in sorted(os.listdir(ter_dir)):
@@ -148,7 +149,8 @@ def land_textures(build_dir):
         tex = base[len("../textures/"):]
         if TMAT.ter_lines(tex)[0] not in (l.strip() for l in lines):
             continue
-        if tex not in out and os.path.isfile(os.path.join(tex_dir, TMAT.map_file_name(tex))):
+        if tex not in seen and os.path.isfile(os.path.join(tex_dir, TMAT.map_file_name(tex))):
+            seen.add(tex)
             out.append(tex)
     return out
 
@@ -206,20 +208,47 @@ def run(build_dir, cache_dir, lat, lon, relief, converter, height_checkpoint=Non
     t0 = time.time()
     size = TMAT.map_size(16)
     workers = max(1, int(workers))
+    import threading
+    height_lock = threading.Lock()
     jobs = []
 
-    def write(tex, rgb, heights):
+    def process_one(tex, dets, canopy):
         try:
-            out = os.path.join(tex_dir, TMAT.map_file_name(tex))
-            rgba = TMAT.material_map(rgb, relief, heights=heights,
-                                     m_per_px=TMAT.texture_m_per_px(tex, size))
-            return TMAT.encode_dds(rgba, out, converter, relief, heights=TMAT.HEIGHT_RELIEF_VERSION)
+            with Image.open(os.path.join(tex_dir, tex)) as im:
+                if im.mode != "RGB":
+                    im = im.convert("RGB")
+                img = np.asarray(im)
         except Exception:
-            return False
+            return "failed"
+        try:
+            layers = []
+            if dets:
+                mpp = TMAT.texture_m_per_px(tex, img.shape[1]) or 1.0
+                if any(d.get("height_source") != "heightnet" for d in dets):
+                    with height_lock:
+                        heights = height_fn(img, dets, mpp)
+                else:
+                    heights = height_fn(img, dets, mpp)
+                layers.append(cv2.resize(building_raster(dets, heights, img.shape[:2]), (size, size),
+                                         interpolation=cv2.INTER_AREA))
+            if canopy is not None:
+                layers.append(cv2.resize(canopy, (size, size), interpolation=cv2.INTER_AREA))
+            surface = np.maximum.reduce(layers)
+            if float(surface.max()) < MIN_HEIGHT_M:
+                return "flat"
+            rgb = TMAT.load_rgb(img, size)
+            img = None
+            out = os.path.join(tex_dir, TMAT.map_file_name(tex))
+            rgba = TMAT.material_map(rgb, relief, heights=surface,
+                                     m_per_px=TMAT.texture_m_per_px(tex, size))
+            ok = TMAT.encode_dds(rgba, out, converter, relief, heights=TMAT.HEIGHT_RELIEF_VERSION)
+            return "made" if ok else "failed"
+        except Exception:
+            return "failed"
 
     def settle(keep):
         while len(jobs) > keep:                  # bounds the maps waiting in memory
-            stats["made" if jobs.pop(0).result() else "failed"] += 1
+            stats[jobs.pop(0).result()] += 1
 
     textures = land_textures(build_dir)
     with ThreadPoolExecutor(workers) as pool:
@@ -232,26 +261,7 @@ def run(build_dir, cache_dir, lat, lon, relief, converter, height_checkpoint=Non
             if not dets and canopy is None:
                 stats["none"] += 1
                 continue
-            try:
-                img = np.asarray(Image.open(os.path.join(tex_dir, tex)).convert("RGB"))
-            except Exception:
-                stats["failed"] += 1
-                continue
-            layers = []
-            if dets:
-                mpp = TMAT.texture_m_per_px(tex, img.shape[1]) or 1.0
-                heights = height_fn(img, dets, mpp)
-                layers.append(cv2.resize(building_raster(dets, heights, img.shape[:2]), (size, size),
-                                         interpolation=cv2.INTER_AREA))
-            if canopy is not None:
-                layers.append(cv2.resize(canopy, (size, size), interpolation=cv2.INTER_AREA))
-            surface = np.maximum.reduce(layers)
-            if float(surface.max()) < MIN_HEIGHT_M:
-                stats["flat"] += 1
-                continue
-            rgb = TMAT.load_rgb(img, size)
-            img = None
-            jobs.append(pool.submit(write, tex, rgb, surface))
+            jobs.append(pool.submit(process_one, tex, dets, canopy))
             settle(2 * workers)
         settle(0)
     for name in os.listdir(cache_dir):

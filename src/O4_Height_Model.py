@@ -265,8 +265,11 @@ def load_height_model(checkpoint_path=None, device=None):
         model._o4_tensorrt = _tensorrt_engine(
             model, path, arch, crop_px, len(_encode_scalars(100.0, 10.0, 0.5, scalar_layout)))
     if str(device).startswith("cuda"):
-        with GPUB.step("load heightnet"):
-            model.to(device)
+        # When the TensorRT engine is active, keep the PyTorch weights off VRAM;
+        # the torch fallback is only needed if O4_BLD_HEIGHT_FP16=0 is toggled.
+        if model._o4_tensorrt is None:
+            with GPUB.step("load heightnet"):
+                model.to(device)
     else:
         model.to(device)
     model.eval()
@@ -403,8 +406,11 @@ def _detection_crop(image, det, m_per_px, half_px, crop_px, scalar_layout):
     sx1, sy1 = min(img_w, x1), min(img_h, y1)
     if sx1 <= sx0 or sy1 <= sy0:
         return None
-    window = np.zeros((y1 - y0, x1 - x0, 3), dtype=np.uint8)
-    window[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = image[sy0:sy1, sx0:sx1]
+    if sx0 == x0 and sy0 == y0 and sx1 == x1 and sy1 == y1:
+        window = image[sy0:sy1, sx0:sx1]
+    else:
+        window = np.zeros((y1 - y0, x1 - x0, 3), dtype=np.uint8)
+        window[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = image[sy0:sy1, sx0:sx1]
     crop = cv2.resize(window, (crop_px, crop_px), interpolation=cv2.INTER_LINEAR)
     return crop, _encode_scalars(area_m2, long_m, m_per_px, scalar_layout)
 
@@ -417,14 +423,17 @@ def _tensorrt_engine(model, path, arch, crop_px, n_scalars):
     B = DEFAULT_HEIGHT_BATCH
 
     def export(onnx_path):
-        torch.onnx.export(model, (torch.rand(B, 3, crop_px, crop_px), torch.rand(B, n_scalars)),
-                          onnx_path, input_names=["image", "scalars"], output_names=["height"],
-                          opset_version=17, dynamo=False)
+        torch.onnx.export(
+            model, (torch.rand(4, 3, crop_px, crop_px), torch.rand(4, n_scalars)),
+            onnx_path, input_names=["image", "scalars"], output_names=["height"],
+            dynamic_axes={"image": {0: "batch"}, "scalars": {0: "batch"}, "height": {0: "batch"}},
+            opset_version=17, dynamo=False,
+        )
 
     st = os.stat(path)
     source = (f"{os.path.realpath(path)}|{st.st_size}|{st.st_mtime_ns}"
-              f"|{B}x3x{crop_px}x{crop_px}+{n_scalars}")
-    runner = TRT.engine(f"heightnet_{arch}", source, export)
+              f"|dyn_1_128_{B}x3x{crop_px}x{crop_px}+{n_scalars}")
+    runner = TRT.engine(f"heightnet_{arch}", source, export, dynamic_batch=(1, 128, B))
     if runner is not None:
         print("HeightNet heights: running through TensorRT (fp16 engine)")
     return runner
@@ -477,6 +486,8 @@ def _predict_heights_cuda(model, image, detections, m_per_px, batch_size, out,
             if trt_engine is not None:
                 pending = trt_engine(imgs, scal)
             else:
+                if next(model.parameters()).device.type != "cuda":
+                    model.to(device)
                 with torch.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
                     pending = model(imgs, scal)
             valid_idx.extend(idx)

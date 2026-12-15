@@ -84,7 +84,7 @@ def _take_lock(lock_path):
     return False
 
 
-def _build(trt, path, export_onnx, half_io):
+def _build(trt, path, export_onnx, half_io, *, bf16=False, dynamic_batch=None):
     logger = trt.Logger(trt.Logger.WARNING)
     work = tempfile.mkdtemp(prefix="onnx_", dir=os.path.dirname(path))
     onnx_path = os.path.join(work, "model.onnx")
@@ -98,12 +98,24 @@ def _build(trt, path, export_onnx, half_io):
             raise RuntimeError("; ".join(str(parser.get_error(i)) for i in range(parser.num_errors)))
         cfg = builder.create_builder_config()
         cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, WORKSPACE_MB << 20)
-        cfg.set_flag(trt.BuilderFlag.FP16)
+        if bf16:
+            cfg.set_flag(trt.BuilderFlag.BF16)
+        else:
+            cfg.set_flag(trt.BuilderFlag.FP16)
         if half_io:
+            io_dt = trt.bfloat16 if bf16 else trt.float16
             for i in range(net.num_inputs):
-                net.get_input(i).dtype = trt.float16
+                net.get_input(i).dtype = io_dt
             for i in range(net.num_outputs):
-                net.get_output(i).dtype = trt.float16
+                net.get_output(i).dtype = io_dt
+        if dynamic_batch is not None:
+            min_b, opt_b, max_b = (int(v) for v in dynamic_batch)
+            profile = builder.create_optimization_profile()
+            for i in range(net.num_inputs):
+                inp = net.get_input(i)
+                tail = tuple(int(d) for d in inp.shape[1:])
+                profile.set_shape(inp.name, (min_b,) + tail, (opt_b,) + tail, (max_b,) + tail)
+            cfg.add_optimization_profile(profile)
         data = builder.build_serialized_network(net, cfg)
         if data is None:
             raise RuntimeError("TensorRT build failed")
@@ -120,17 +132,21 @@ def _build(trt, path, export_onnx, half_io):
         os.rmdir(work)
 
 
-def engine(name, source_id, export_onnx, half_io=False, log=print):
+def engine(name, source_id, export_onnx, half_io=False, log=print, *,
+           bf16=False, dynamic_batch=None):
     """``Runner`` for engine ``name``, built on first use, or None to keep torch.
 
     ``source_id`` names the weights and input shapes; ``export_onnx(path)``
-    writes the model to ONNX at fixed shapes (fp32; ``half_io`` makes the
-    engine's inputs and outputs fp16).
+    writes the model to ONNX (fp32; ``half_io`` makes the engine's inputs and
+    outputs fp16 or bf16). ``dynamic_batch=(min_b, opt_b, max_b)`` enables
+    dynamic batch execution without zero-padding smaller batches.
     """
     if not enabled() or name in _failed:
         return None
     trt = _trt()
     if trt is None:
+        return None
+    if bf16 and not hasattr(trt.BuilderFlag, "BF16"):
         return None
     import torch
     if not torch.cuda.is_available():
@@ -148,7 +164,8 @@ def engine(name, source_id, export_onnx, half_io=False, log=print):
                     log(f"[TensorRT] {name}: building the engine for this GPU (one-time, a few minutes) ...")
                     t0 = time.time()
                     with GPUB.step("tensorrt build", need_mb=BUILD_NEED_MB):
-                        _build(trt, path, export_onnx, half_io)
+                        _build(trt, path, export_onnx, half_io, bf16=bf16,
+                               dynamic_batch=dynamic_batch)
                     log(f"[TensorRT] {name}: engine built in {time.time() - t0:.0f} s")
             finally:
                 try:
@@ -163,14 +180,21 @@ def engine(name, source_id, export_onnx, half_io=False, log=print):
 
 
 class Runner:
-    """Calls a fixed-batch engine like the torch model: inputs in engine order
-    (CUDA tensors, cast to the engine's dtypes), returns the output tensor(s)."""
+    """Calls a fixed- or dynamic-batch engine like the torch model: inputs in
+    engine order (CUDA tensors, cast to the engine's dtypes), returns the
+    output tensor(s) with zero-copy binding whenever shapes and dtypes match."""
 
-    _DTYPES = {"FLOAT": "float32", "HALF": "float16", "INT32": "int32", "INT64": "int64"}
+    _DTYPES = {
+        "FLOAT": "float32",
+        "HALF": "float16",
+        "BF16": "bfloat16",
+        "INT32": "int32",
+        "INT64": "int64",
+    }
 
     def __init__(self, trt, torch, path):
         self.torch = torch
-        self.lock = threading.Lock()  # one set of io buffers
+        self.lock = threading.Lock()  # one execution context
         with open(path, "rb") as f:
             # ERROR: the default-stream performance note would print every process
             self.engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(f.read())
@@ -179,19 +203,30 @@ class Runner:
         self.ctx = self.engine.create_execution_context(
             trt.ExecutionContextAllocationStrategy.USER_MANAGED)
         self.scratch_bytes = int(self.engine.device_memory_size_v2)
-        self.inputs, self.outputs, self.bufs = [], [], {}
+        self.inputs, self.outputs = [], []
+        self._shapes, self._dtypes = {}, {}
+        self.dynamic = False
         for i in range(self.engine.num_io_tensors):
             name = self.engine.get_tensor_name(i)
             dtype = getattr(torch, self._DTYPES[self.engine.get_tensor_dtype(name).name])
-            self.bufs[name] = torch.empty(tuple(self.engine.get_tensor_shape(name)),
-                                          dtype=dtype, device="cuda")
-            self.ctx.set_tensor_address(name, self.bufs[name].data_ptr())
+            shape = tuple(int(d) for d in self.engine.get_tensor_shape(name))
+            self._shapes[name] = shape
+            self._dtypes[name] = dtype
             is_input = self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT
-            (self.inputs if is_input else self.outputs).append(name)
-        self.batch = self.bufs[self.inputs[0]].shape[0]
+            if is_input:
+                self.inputs.append(name)
+                if shape[0] < 0:
+                    self.dynamic = True
+            else:
+                self.outputs.append(name)
+        if self.dynamic:
+            _min_s, _opt_s, max_s = self.engine.get_tensor_profile_shape(self.inputs[0], 0)
+            self.batch = int(max_s[0])
+        else:
+            self.batch = int(self._shapes[self.inputs[0]][0])
 
     def input_shape(self, i=0):
-        return tuple(self.bufs[self.inputs[i]].shape)
+        return self._shapes[self.inputs[i]]
 
     def __call__(self, *inputs):
         n = inputs[0].shape[0]
@@ -205,17 +240,56 @@ class Runner:
             return self._run_locked(inputs)
 
     def _run_locked(self, inputs):
-        n = inputs[0].shape[0]
-        for name, x in zip(self.inputs, inputs):
-            buf = self.bufs[name]
-            buf[:n].copy_(x)
-            if n < self.batch:
-                buf[n:].zero_()
         torch = self.torch
+        n = int(inputs[0].shape[0])
+        keepalive = []
+        if self.dynamic:
+            for name, x in zip(self.inputs, inputs):
+                dt = self._dtypes[name]
+                if x.dtype != dt or not x.is_contiguous():
+                    x = x.to(dtype=dt).contiguous()
+                self.ctx.set_input_shape(name, tuple(x.shape))
+                self.ctx.set_tensor_address(name, x.data_ptr())
+                keepalive.append(x)
+            out_tensors = []
+            for name in self.outputs:
+                oshape = tuple(int(d) for d in self.ctx.get_tensor_shape(name))
+                out = torch.empty(oshape, dtype=self._dtypes[name], device="cuda")
+                self.ctx.set_tensor_address(name, out.data_ptr())
+                out_tensors.append(out)
+            scratch_bytes = max(1, int(self.ctx.update_device_memory_size_for_shapes()))
+            scratch = torch.empty(scratch_bytes, dtype=torch.uint8, device="cuda")
+            self.ctx.set_device_memory(scratch.data_ptr(), scratch_bytes)
+            if not self.ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream):
+                raise RuntimeError("TensorRT execution failed")
+            del scratch, keepalive
+            return out_tensors
+
+        # Fixed-batch engine: zero-copy bind when n == self.batch and tensor matches
+        # dtype/contiguity; pad only tail batches where n < self.batch.
+        for name, x in zip(self.inputs, inputs):
+            dt = self._dtypes[name]
+            if n == self.batch:
+                if x.dtype != dt or not x.is_contiguous():
+                    x = x.to(dtype=dt).contiguous()
+                self.ctx.set_tensor_address(name, x.data_ptr())
+                keepalive.append(x)
+            else:
+                buf = torch.zeros(self._shapes[name], dtype=dt, device="cuda")
+                buf[:n].copy_(x)
+                self.ctx.set_tensor_address(name, buf.data_ptr())
+                keepalive.append(buf)
+        out_tensors = []
+        for name in self.outputs:
+            out = torch.empty(self._shapes[name], dtype=self._dtypes[name], device="cuda")
+            self.ctx.set_tensor_address(name, out.data_ptr())
+            out_tensors.append(out)
         scratch = torch.empty(self.scratch_bytes, dtype=torch.uint8, device="cuda")
         self.ctx.set_device_memory(scratch.data_ptr(), self.scratch_bytes)
         if not self.ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream):
             raise RuntimeError("TensorRT execution failed")
         # the caching allocator reuses the scratch only after this stream's work
-        del scratch
-        return [self.bufs[name][:n].clone() for name in self.outputs]
+        del scratch, keepalive
+        if n == self.batch:
+            return out_tensors
+        return [out[:n].clone() for out in out_tensors]

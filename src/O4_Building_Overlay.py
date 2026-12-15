@@ -1692,90 +1692,125 @@ def _load_custom_scenery_building_exclusions(
                 cache_dir,
                 create_no_window=SEGFORMER._CREATE_NO_WINDOW,
             )
-            object_defs = []
-            polygon_defs = []
-            current_polygon_is_facade = False
-            current_winding = None
+            def _parse_custom_dsf():
+                local_objects = []
+                local_polys = []
+                local_skipped_objects = 0
+                local_skipped_clutter = 0
+                # Per-definition metadata tables: each DSF has ~50-500 unique
+                # OBJECT_DEFs / POLYGON_DEFs referenced hundreds of thousands of times.
+                object_def_info = []  # None (clutter/missing) or (path, w_m, h_m)
+                object_def_clutter = []
+                polygon_def_is_facade = []
+                current_polygon_is_facade = False
+                current_winding = None
 
-            with open(cached_text_path, "r", encoding="utf-8", errors="ignore") as text_file:
-                for raw_line in text_file:
-                    line = raw_line.strip()
-                    if line.startswith("OBJECT_DEF "):
-                        object_defs.append(line.split(" ", 1)[1])
-                    elif line.startswith("POLYGON_DEF "):
-                        polygon_defs.append(line.split(" ", 1)[1])
-                    elif line.startswith("OBJECT "):
-                        parts = line.split()
-                        try:
-                            object_index = int(parts[1])
-                            object_path = object_defs[object_index]
-                            object_lon = float(parts[2])
-                            object_lat = float(parts[3])
-                            object_heading = float(parts[4]) if len(parts) > 4 else 0.0
-                        except (IndexError, ValueError):
-                            skipped_objects += 1
-                            continue
-                        if _is_nonblocking_clutter_object(object_path):
-                            # Street lights and similar point props must not
-                            # block building placement in other scenery.
-                            skipped_clutter += 1
-                            continue
-                        dims_key = (object_path, package_dir)
-                        if dims_key in dims_memo:
-                            dims = dims_memo[dims_key]
-                        else:
-                            dims = dims_memo[dims_key] = _custom_object_dims(
-                                object_path,
-                                package_dir,
-                                library_index,
-                                cache_dir,
-                            )
-                        if dims is None:
-                            skipped_objects += 1
-                            continue
-                        object_width_m, object_height_m = dims
-                        objects.append(
-                            {
-                                'lat': object_lat,
-                                'lon': object_lon,
-                                'heading': object_heading,
-                                'w_m': object_width_m,
-                                'h_m': object_height_m,
-                                'path': object_path,
-                            }
-                        )
-                    elif line.startswith("BEGIN_POLYGON "):
-                        parts = line.split()
-                        current_polygon_is_facade = False
-                        current_winding = None
-                        try:
-                            polygon_index = int(parts[1])
-                            polygon_path = polygon_defs[polygon_index]
-                            current_polygon_is_facade = (
+                with open(cached_text_path, "r", encoding="utf-8", errors="ignore") as text_file:
+                    for raw_line in text_file:
+                        line = raw_line.strip()
+                        if line.startswith("OBJECT_DEF "):
+                            object_path = line.split(" ", 1)[1]
+                            if _is_nonblocking_clutter_object(object_path):
+                                object_def_info.append(None)
+                                object_def_clutter.append(True)
+                            else:
+                                dims_key = (object_path, package_dir)
+                                if dims_key in dims_memo:
+                                    dims = dims_memo[dims_key]
+                                else:
+                                    dims = dims_memo[dims_key] = _custom_object_dims(
+                                        object_path,
+                                        package_dir,
+                                        library_index,
+                                        cache_dir,
+                                    )
+                                if dims is None:
+                                    object_def_info.append(None)
+                                else:
+                                    object_def_info.append((object_path, dims[0], dims[1]))
+                                object_def_clutter.append(False)
+                        elif line.startswith("POLYGON_DEF "):
+                            polygon_path = line.split(" ", 1)[1]
+                            polygon_def_is_facade.append(
                                 polygon_path.replace('\\', '/').lower().endswith('.fac')
                             )
-                        except (IndexError, ValueError):
+                        elif line.startswith("OBJECT "):
+                            parts = line.split()
+                            try:
+                                object_index = int(parts[1])
+                                info = object_def_info[object_index]
+                                if info is None:
+                                    if object_def_clutter[object_index]:
+                                        local_skipped_clutter += 1
+                                    else:
+                                        local_skipped_objects += 1
+                                    continue
+                                object_lon = float(parts[2])
+                                object_lat = float(parts[3])
+                                object_heading = float(parts[4]) if len(parts) > 4 else 0.0
+                            except (IndexError, ValueError):
+                                local_skipped_objects += 1
+                                continue
+                            object_path, object_width_m, object_height_m = info
+                            local_objects.append(
+                                {
+                                    'lat': object_lat,
+                                    'lon': object_lon,
+                                    'heading': object_heading,
+                                    'w_m': object_width_m,
+                                    'h_m': object_height_m,
+                                    'path': object_path,
+                                }
+                            )
+                        elif line.startswith("BEGIN_POLYGON "):
+                            parts = line.split()
                             current_polygon_is_facade = False
-                    elif line == "BEGIN_WINDING" and current_polygon_is_facade:
-                        current_winding = []
-                    elif line.startswith("POLYGON_POINT ") and current_winding is not None:
-                        parts = line.split()
-                        try:
-                            current_winding.append((float(parts[2]), float(parts[1])))
-                        except (IndexError, ValueError):
-                            pass
-                    elif line == "END_WINDING" and current_winding is not None:
-                        if len(current_winding) >= 3:
-                            polys.append(current_winding)
-                        current_winding = None
-                    elif line == "END_POLYGON":
-                        current_polygon_is_facade = False
-                        current_winding = None
+                            current_winding = None
+                            try:
+                                current_polygon_is_facade = polygon_def_is_facade[int(parts[1])]
+                            except (IndexError, ValueError):
+                                current_polygon_is_facade = False
+                        elif line == "BEGIN_WINDING" and current_polygon_is_facade:
+                            current_winding = []
+                        elif line.startswith("POLYGON_POINT ") and current_winding is not None:
+                            parts = line.split()
+                            try:
+                                current_winding.append((float(parts[2]), float(parts[1])))
+                            except (IndexError, ValueError):
+                                pass
+                        elif line == "END_WINDING" and current_winding is not None:
+                            if len(current_winding) >= 3:
+                                local_polys.append(current_winding)
+                            current_winding = None
+                        elif line == "END_POLYGON":
+                            current_polygon_is_facade = False
+                            current_winding = None
+                return {
+                    "objects": local_objects,
+                    "polys": local_polys,
+                    "skipped_objects": local_skipped_objects,
+                    "skipped_clutter": local_skipped_clutter,
+                }
 
+            cat_stamp = getattr(_LIBRARY_CATALOG, "stamp", None) if _LIBRARY_CATALOG is not None else None
+            parse_ver = f"custom-buildings-v1|{os.path.realpath(package_dir)}|{len(library_index)}|{cat_stamp}"
+            parsed = PCACHE.load_or_build(
+                cached_text_path,
+                cache_dir,
+                "dsf_parse",
+                _parse_custom_dsf,
+                version=parse_ver,
+            )
+            new_objects = parsed.get("objects", ())
+            new_polys = parsed.get("polys", ())
+            skipped_objects += int(parsed.get("skipped_objects", 0))
+            skipped_clutter += int(parsed.get("skipped_clutter", 0))
             if _review_dump_enabled():
-                for obj in objects[n_obj0:]:
-                    obj['src'] = folder_name
-                polys[n_poly0:] = [_SrcRing(ring, folder_name) for ring in polys[n_poly0:]]
+                objects.extend(dict(obj, src=folder_name) for obj in new_objects)
+                polys.extend(_SrcRing(ring, folder_name) for ring in new_polys)
+            else:
+                objects.extend(new_objects)
+                polys.extend(new_polys)
             verbose_print(
                 f"  [custom scenery bld] {folder_name}: "
                 f"+{len(objects) - n_obj0} objects  "
@@ -2880,7 +2915,20 @@ CONTEXT_FACADE_VARIANTS = {
 }
 
 
-def _dominant_detection_landcover(veg_map, jx, jy, m_per_px):
+_LANDCOVER_INTEGRAL_CLASSES = tuple(c for c in range(1, 9) if c != _SF_BUILDING)
+
+
+def _build_landcover_integrals(veg_map):
+    """Precompute O(1) integral images for non-building landcover classes (1..7)."""
+    if veg_map is None or not getattr(veg_map, "size", 0):
+        return None
+    return tuple(
+        (c, cv2.integral((veg_map == c).astype(np.uint8), sdepth=cv2.CV_32S))
+        for c in _LANDCOVER_INTEGRAL_CLASSES
+    )
+
+
+def _dominant_detection_landcover(veg_map, jx, jy, m_per_px, integrals=None):
     """Return dominant non-building landcover in a 50 m center window."""
     if veg_map is None or not getattr(veg_map, "size", 0):
         return None
@@ -2891,6 +2939,15 @@ def _dominant_detection_landcover(veg_map, jx, jy, m_per_px):
     r = max(1, int(50.0 / max(float(m_per_px), 0.1)))
     y0, y1 = max(0, jy - r), min(h, jy + r + 1)
     x0, x1 = max(0, jx - r), min(w, jx + r + 1)
+    if integrals is not None:
+        best_c = None
+        best_n = 0
+        for c, ig in integrals:
+            n = int(ig[y1, x1]) - int(ig[y0, x1]) - int(ig[y1, x0]) + int(ig[y0, x0])
+            if n > best_n:
+                best_n = n
+                best_c = c
+        return best_c
     arr = np.asarray(veg_map[y0:y1, x0:x1], dtype=np.int64).ravel()
     arr = arr[(arr >= 0) & (arr < 9)]
     if not arr.size:
@@ -2904,7 +2961,8 @@ def _dominant_detection_landcover(veg_map, jx, jy, m_per_px):
 
 
 def _facade_for_detection(facade_cls, veg_map, jx, jy, m_per_px,
-                          lat=0.0, lon=0.0, include_simheaven_assets=True):
+                          lat=0.0, lon=0.0, include_simheaven_assets=True,
+                          landcover_integrals=None):
     """Pick a facade lib path for a YOLO detection using SegFormer landcover context.
 
     Samples a ~50 m radius window around the detection center, takes the
@@ -2912,7 +2970,9 @@ def _facade_for_detection(facade_cls, veg_map, jx, jy, m_per_px,
     CONTEXT_FACADE_VARIANTS. Falls back to DEFAULT_FACADE_VARIANTS_BY_CLASS.
     Variant within the pool is chosen by a stable hash so identical detections
     always pick the same path."""
-    dominant = _dominant_detection_landcover(veg_map, jx, jy, m_per_px)
+    dominant = _dominant_detection_landcover(
+        veg_map, jx, jy, m_per_px, integrals=landcover_integrals
+    )
     variants = CONTEXT_FACADE_VARIANTS.get((facade_cls, dominant))
     if variants and not include_simheaven_assets:
         variants = tuple(
@@ -4041,7 +4101,8 @@ def _start_large_footprint_jobs(detections, building_mask, m_per_px):
             -float(d.get('confidence', 0.0)),
         ),
     )
-    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='bld-rings')
+    n_workers = max(1, min(len(jobs), max(2, (os.cpu_count() or 4) // 2))) if jobs else 1
+    executor = ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix='bld-rings')
     futures = {
         id(d): executor.submit(_large_footprint_rings, d, building_mask, m_per_px)
         for d in jobs
@@ -6472,11 +6533,6 @@ def _append_yolo_result_detections(
         if corners_tensor is None:
             return
         corners = corners_tensor.detach().cpu().numpy()
-        xywhr_tensor = getattr(obb, 'xywhr', None)
-        xywhr = (
-            None if xywhr_tensor is None
-            else xywhr_tensor.detach().cpu().numpy()
-        )
         confs = (
             obb.conf.detach().cpu().numpy()
             if obb.conf is not None else np.ones((len(corners),), dtype=float)
@@ -6485,8 +6541,6 @@ def _append_yolo_result_detections(
             obb.cls.detach().cpu().numpy()
             if obb.cls is not None else np.zeros((len(corners),), dtype=float)
         )
-        if xywhr is not None and len(xywhr) != len(corners):
-            xywhr = None
         if _env_flag("O4_BLD_YOLO_VEC_CONVERT", True):
             shifted_all = np.asarray(corners, dtype=np.float32).reshape(-1, 4, 2).copy()
             shifted_all[..., 0] += float(ox)
@@ -6496,6 +6550,13 @@ def _append_yolo_result_detections(
                 model_class_count=model_class_count,
             ))
             return
+        xywhr_tensor = getattr(obb, 'xywhr', None)
+        xywhr = (
+            None if xywhr_tensor is None
+            else xywhr_tensor.detach().cpu().numpy()
+        )
+        if xywhr is not None and len(xywhr) != len(corners):
+            xywhr = None
         for det_idx, (points, score, cls) in enumerate(zip(corners, confs, classes)):
             shifted = np.asarray(points, dtype=np.float32).reshape(4, 2)
             shifted[:, 0] += float(ox)
@@ -6579,14 +6640,35 @@ def _detection_center_px(detection):
 
 
 def _apply_heightnet_to_detections(
-    height_model, image, detections, m_per_px, *, region='generic', veg_map=None
+    height_model, image, detections, m_per_px, *, region='generic', veg_map=None,
+    landcover_integrals=None,
 ):
     """Apply HeightNet with regional soft limits and contextual hard caps."""
     if height_model is None or not detections or image is None:
         return
-    heights = HEIGHTMODEL.predict_detection_heights(
-        height_model, image, detections, m_per_px
-    )
+    # Reuse raw predictions already computed for farmland/greenhouse checks on
+    # the same image so buildings are not sent through HeightNet twice.
+    need_idx = [
+        i for i, d in enumerate(detections)
+        if '_heightnet_raw_m' not in d
+    ]
+    heights = np.empty((len(detections),), dtype=np.float64)
+    for i, d in enumerate(detections):
+        if '_heightnet_raw_m' in d:
+            heights[i] = float(d['_heightnet_raw_m'])
+    if need_idx:
+        if len(need_idx) == len(detections):
+            heights = HEIGHTMODEL.predict_detection_heights(
+                height_model, image, detections, m_per_px
+            )
+        else:
+            pred_sub = HEIGHTMODEL.predict_detection_heights(
+                height_model, image, [detections[i] for i in need_idx], m_per_px
+            )
+            for idx_pos, val in zip(need_idx, pred_sub):
+                heights[idx_pos] = val
+    if landcover_integrals is None and veg_map is not None and len(detections) >= 32:
+        landcover_integrals = _build_landcover_integrals(veg_map)
     lo = float(HEIGHTMODEL.HEIGHT_MODEL_MIN_M)
     for det, height in zip(detections, heights):
         height = float(height)
@@ -6595,7 +6677,8 @@ def _apply_heightnet_to_detections(
         center = _detection_center_px(det)
         if center is not None:
             landcover_class = _dominant_detection_landcover(
-                veg_map, center[0], center[1], m_per_px
+                veg_map, center[0], center[1], m_per_px,
+                integrals=landcover_integrals,
             )
             if landcover_class is not None:
                 det['height_landcover_class'] = landcover_class
@@ -6655,31 +6738,80 @@ def _run_yolo_obb_inference(model, image, *, imgsz, stride, conf, iou, max_det,
                     del results
                 del crop_bgr
         else:
-            for batch in _iter_yolo_crop_batches(
-                image, int(stride), effective_batch, skip_rects_px=skip_rects_px
-            ):
-                offsets = [(ox, oy) for ox, oy, _ in batch]
-                crops = [np.ascontiguousarray(crop[..., ::-1]) for _, _, crop in batch]
-                with torch.inference_mode():
-                    results = model.predict(
-                        source=crops,
-                        imgsz=int(imgsz),
-                        conf=float(conf),
-                        iou=float(iou),
-                        max_det=int(max_det),
-                        device=device,
-                        verbose=False,
-                        stream=True,
-                        **predict_options,
-                        batch=effective_batch,
-                    )
-                    for (ox, oy), result in zip(offsets, results):
-                        _append_yolo_result_detections(
-                            detections, result, ox, oy,
-                            img_w=img_w, img_h=img_h, m_per_px=m_per_px,
-                            model_class_count=model_class_count,
+            stride_i = int(stride)
+            imgsz_i = int(imgsz)
+            use_gpu_tensor = (
+                str(device) != "cpu"
+                and torch.cuda.is_available()
+                and type(model).__module__.startswith("ultralytics")
+                and image.ndim == 3 and image.shape[2] == 3
+                and img_h % imgsz_i == 0 and img_w % imgsz_i == 0
+                and stride_i == imgsz_i
+            )
+            if use_gpu_tensor:
+                # Single 48 MB uint8 upload + GPU slicing avoids RGB->BGR->RGB
+                # copies and Ultralytics LetterBox overhead (~20% faster, bit-exact).
+                coords = [
+                    (ox, oy)
+                    for oy in range(0, img_h, stride_i)
+                    for ox in range(0, img_w, stride_i)
+                    if not (skip_rects_px and crop_fully_covered(ox, oy, stride_i, img_w, img_h, skip_rects_px))
+                ]
+                if coords:
+                    crop_dtype = torch.float16 if predict_options.get("half") else torch.float32
+                    with torch.inference_mode():
+                        tex_gpu = torch.from_numpy(np.ascontiguousarray(image)).to("cuda")
+                        for b0 in range(0, len(coords), effective_batch):
+                            offsets = coords[b0:b0 + effective_batch]
+                            batch_t = torch.stack([
+                                tex_gpu[oy:oy + imgsz_i, ox:ox + imgsz_i]
+                                for ox, oy in offsets
+                            ]).permute(0, 3, 1, 2).contiguous().to(dtype=crop_dtype).div_(255.0)
+                            results = model.predict(
+                                source=batch_t,
+                                imgsz=imgsz_i,
+                                conf=float(conf),
+                                iou=float(iou),
+                                max_det=int(max_det),
+                                device=device,
+                                verbose=False,
+                                stream=False,
+                                **predict_options,
+                            )
+                            for (ox, oy), result in zip(offsets, results):
+                                _append_yolo_result_detections(
+                                    detections, result, ox, oy,
+                                    img_w=img_w, img_h=img_h, m_per_px=m_per_px,
+                                    model_class_count=model_class_count,
+                                )
+                            del results, batch_t
+                        del tex_gpu
+            else:
+                for batch in _iter_yolo_crop_batches(
+                    image, stride_i, effective_batch, skip_rects_px=skip_rects_px
+                ):
+                    offsets = [(ox, oy) for ox, oy, _ in batch]
+                    crops = [np.ascontiguousarray(crop[..., ::-1]) for _, _, crop in batch]
+                    with torch.inference_mode():
+                        results = model.predict(
+                            source=crops,
+                            imgsz=imgsz_i,
+                            conf=float(conf),
+                            iou=float(iou),
+                            max_det=int(max_det),
+                            device=device,
+                            verbose=False,
+                            stream=True,
+                            **predict_options,
+                            batch=effective_batch,
                         )
-                    del results, crops, offsets
+                        for (ox, oy), result in zip(offsets, results):
+                            _append_yolo_result_detections(
+                                detections, result, ox, oy,
+                                img_w=img_w, img_h=img_h, m_per_px=m_per_px,
+                                model_class_count=model_class_count,
+                            )
+                        del results, crops, offsets
         return detections
 
     def _detect_admitted(effective_batch):
@@ -7816,7 +7948,7 @@ def _suppress_overlapping_yolo_detections(
     coverage_threshold=0.35,
     min_overlap_m2=25.0,
     m_per_px=1.0,
-    cell_size_px=128,
+    cell_size_px=48,
     img_w=None,
     img_h=None,
     pair_rule=False,
@@ -8096,7 +8228,7 @@ def _clipped_area(subject, convex):
     return abs(_signed(out)) if len(out) >= 3 else 0.0
 
 
-def _dedupe_overlapping_placements(placements, lat, lon, cell_m=64.0,
+def _dedupe_overlapping_placements(placements, lat, lon, cell_m=24.0,
                                    debug_path=None, overlap_frac=0.20,
                                    fallback=None, replaced_out=None,
                                    fixed_rings=None):
@@ -8450,12 +8582,39 @@ def _trim_rings_against_mask(poly, block_mask, hard_mask, m_per_px,
 def _inset_poly_px(pts, inset_px):
     """``pts`` pulled ``inset_px`` inward (square corners); ``pts`` itself when
     the polygon is too small to inset."""
+    arr = np.asarray(pts, dtype=np.float64)
+    d = float(inset_px)
+    # Fast analytic path for 4-corner oriented rectangles (all YOLO OBBs).
+    if arr.shape == (4, 2) and d > 0.0:
+        e0 = arr[1] - arr[0]
+        e1 = arr[2] - arr[1]
+        l0 = float(math.hypot(e0[0], e0[1]))
+        l1 = float(math.hypot(e1[0], e1[1]))
+        if l0 > 1e-6 and l1 > 1e-6:
+            u0 = e0 / l0
+            u1 = e1 / l1
+            if abs(float(u0[0] * u1[0] + u0[1] * u1[1])) < 1e-3:
+                # Verify opposite edges match a rectangle.
+                e2 = arr[3] - arr[2]
+                if (abs(e0[0] + e2[0]) <= 1.5 and abs(e0[1] + e2[1]) <= 1.5):
+                    hl0 = 0.5 * l0 - d
+                    hl1 = 0.5 * l1 - d
+                    if hl0 <= 1e-6 or hl1 <= 1e-6:
+                        return pts
+                    c = arr.mean(axis=0)
+                    v0 = u0 * hl0
+                    v1 = u1 * hl1
+                    out = np.array((
+                        c - v0 - v1,
+                        c + v0 - v1,
+                        c + v0 + v1,
+                        c - v0 + v1,
+                    ), dtype=np.float64)
+                    return np.rint(out).astype(np.int32)
     from shapely.geometry import Polygon
 
     try:
-        shrunk = Polygon(np.asarray(pts, dtype=np.float64)).buffer(
-            -float(inset_px), join_style=2
-        )
+        shrunk = Polygon(arr).buffer(-d, join_style=2)
     except Exception:
         return pts
     if shrunk.is_empty or shrunk.geom_type != 'Polygon':
@@ -8565,10 +8724,10 @@ def _pixel_ring_to_latlon(points_px, img_w, img_h, lat_n, lat_s, lon_w, lon_e):
 
 def _write_polygon_winding(handle, lonlat_ring):
     """Write a DSF polygon winding from a sequence of ``(lon, lat)`` tuples."""
-    handle.write("BEGIN_WINDING\n")
-    for lon_pt, lat_pt in lonlat_ring:
-        handle.write(f"POLYGON_POINT {lon_pt:.7f} {lat_pt:.7f}\n")
-    handle.write("END_WINDING\n")
+    lines = ["BEGIN_WINDING\n"]
+    lines.extend(f"POLYGON_POINT {lon_pt:.7f} {lat_pt:.7f}\n" for lon_pt, lat_pt in lonlat_ring)
+    lines.append("END_WINDING\n")
+    handle.write("".join(lines))
 
 
 def _ccw_lonlat_ring(lonlat_ring):
@@ -8581,9 +8740,14 @@ def _ccw_lonlat_ring(lonlat_ring):
     here, where every facade is written.
     """
     ring = list(lonlat_ring)
+    n = len(ring)
+    if n < 3:
+        return ring
     twice_area = 0.0
-    for (x0, y0), (x1, y1) in zip(ring, ring[1:] + ring[:1]):
+    x0, y0 = ring[-1]
+    for x1, y1 in ring:
         twice_area += x0 * y1 - x1 * y0
+        x0, y0 = x1, y1
     return ring[::-1] if twice_area < 0.0 else ring
 
 
@@ -10446,8 +10610,19 @@ class _BuildingOverlayRun:
         facades = []
         for placement in self.placed_facades:
             ring, path, height_m = placement
+            if ring:
+                r_lons = [p[0] for p in ring]
+                r_lats = [p[1] for p in ring]
+                near_box = _surfaces_near(
+                    boxes, (min(r_lons), max(r_lons)), (min(r_lats), max(r_lats))
+                )
+            else:
+                near_box = None
+            if not near_box:
+                facades.append(placement)
+                continue
             lons, lats = _ring_samples(ring)
-            near = _surfaces_near(boxes, lons, lats)
+            near = _surfaces_near([b for b in boxes if b[0] in near_box], lons, lats)
             cap = float(APPROACH.cap_at(near, lons, lats).min()) if near else math.inf
             if cap >= float(height_m):
                 facades.append(placement)
@@ -10458,7 +10633,28 @@ class _BuildingOverlayRun:
                 lowered += 1
         self.placed_facades = facades
         objects = []
-        for placement in self.placed_stock_objects:
+        if self.placed_stock_objects:
+            b_w = np.array([b[1] for b in boxes], dtype=np.float64)
+            b_e = np.array([b[2] for b in boxes], dtype=np.float64)
+            b_s = np.array([b[3] for b in boxes], dtype=np.float64)
+            b_n = np.array([b[4] for b in boxes], dtype=np.float64)
+            o_lons = np.fromiter((p[0] for p in self.placed_stock_objects),
+                                 dtype=np.float64, count=len(self.placed_stock_objects))
+            o_lats = np.fromiter((p[1] for p in self.placed_stock_objects),
+                                 dtype=np.float64, count=len(self.placed_stock_objects))
+            # Vectorized bbox pre-filter: >99% of objects are nowhere near a runway surface.
+            in_any_box = (
+                (o_lons[:, None] + 0.003 >= b_w[None, :])
+                & (o_lons[:, None] - 0.003 <= b_e[None, :])
+                & (o_lats[:, None] + 0.002 >= b_s[None, :])
+                & (o_lats[:, None] - 0.002 <= b_n[None, :])
+            ).any(axis=1)
+        else:
+            in_any_box = ()
+        for idx_o, placement in enumerate(self.placed_stock_objects):
+            if not in_any_box[idx_o]:
+                objects.append(placement)
+                continue
             o_lon, o_lat, heading, path = placement
             # no object reaches 200 m from its origin: skip the footprint lookup
             near = _surfaces_near(
@@ -10625,7 +10821,7 @@ class _BuildingOverlayRun:
         poly_paths = sorted(facade_paths_set | draped_paths_set)
         poly_idx = {path: i for i, path in enumerate(poly_paths)}
         self._t = time.perf_counter()
-        with open(txt_path, 'w') as f:
+        with open(txt_path, 'w', buffering=1 << 20) as f:
             f.write("PROPERTY sim/planet earth\n")
             f.write("PROPERTY sim/overlay 1\n")
             f.write(f"PROPERTY sim/west  {int(self.lon)}\n")
@@ -10649,9 +10845,11 @@ class _BuildingOverlayRun:
                 f.write(f"BEGIN_POLYGON {idx} 0 2\n")
                 _write_polygon_winding(f, lonlat_ring)
                 f.write("END_POLYGON\n")
-            for o_lon, o_lat, heading, obj_path in self.placed_stock_objects:
-                idx = obj_idx[obj_path]
-                f.write(f"OBJECT {idx} {o_lon:.7f} {o_lat:.7f} {heading:.1f}\n")
+            if self.placed_stock_objects:
+                f.writelines(
+                    f"OBJECT {obj_idx[obj_path]} {o_lon:.7f} {o_lat:.7f} {heading:.1f}\n"
+                    for o_lon, o_lat, heading, obj_path in self.placed_stock_objects
+                )
         self.timings['dsf_text'] += time.perf_counter() - self._t
 
         verbose_print(f"DSF text → {txt_path}")
@@ -10954,16 +11152,19 @@ class _TextureInference:
         # O4_BLD_YOLO_SKIP_EMPTY_PX (experiment, default 0 = off): crops with
         # fewer built-up SegFormer pixels than this are not run through YOLO.
         self._yolo_skip_rects_px = self._covered_rects_px
-        self._stock_skip_rects_px = ()
+        # Higher-ZL textures already cover these rectangles; skip inferring
+        # stock DOTA/DIOR crops that filter_stock_results_by_coverage discards.
+        self._stock_skip_rects_px = tuple(self._covered_rects_px or ())
         _skip_empty_px = _env_int("O4_BLD_YOLO_SKIP_EMPTY_PX", 0)
         if _skip_empty_px > 0 and self.veg_map is not None:
             _empty = empty_crop_rects_px(self.veg_map, int(self.run.yolo_stride), _skip_empty_px)
             if _empty:
                 self._yolo_skip_rects_px = list(self._covered_rects_px or ()) + _empty
                 self.file_counts['yolo_crops_skipped_empty'] = len(_empty)
-            self._stock_skip_rects_px = tuple(empty_crop_rects_px(self.veg_map, 1024, _skip_empty_px))
-            if self._stock_skip_rects_px:
-                self.file_counts['stock_crops_skipped_empty'] = len(self._stock_skip_rects_px)
+            _stock_empty = empty_crop_rects_px(self.veg_map, 1024, _skip_empty_px)
+            if _stock_empty:
+                self._stock_skip_rects_px = tuple(self._stock_skip_rects_px) + tuple(_stock_empty)
+                self.file_counts['stock_crops_skipped_empty'] = len(_stock_empty)
         if self.run.yolo_enabled:
             _source_path = self.run._source_image_path(self.fname, self.run._source_mode, self.run._orthophoto_dir)
             # Native-ZL inference is the default; the ZL16-analysis downsample
@@ -11160,7 +11361,7 @@ class _TextureInference:
                 stock_res = None
         dior_model = getattr(self.run, 'dior_model', None)
         dior_classes = tuple(getattr(self.run, 'dior_static_classes', ()) or ())
-        if dior_model is not None and any(
+        if dior_model is not None and not self.mesh_water_full and any(
                 float(self.m_per_px) <= STOCKYOLO._MAX_M_PER_PX.get(c, float('inf'))
                 for c in dior_classes):
             try:
@@ -11366,24 +11567,50 @@ class _TexturePass:
     @with_verbose_logging
     def execute(self):
         """Run the per-texture placement stages in order."""
-        if self._reuse_cached_placements():
-            return
-        self._unpack_prep()
-        if self._finish_if_empty():
-            return
-        self._build_masks()
-        self._sort_farmland()
-        self._apply_seg_first()
-        self._trim_against_existing_scenery()
-        self._predict_heights()
-        self._place_detections()
-        if self.review is not None:
-            try:
-                self._write_review_dump()
-            except Exception as exc:
-                print(f"    [Bld review] {self.fname}: dump failed: {exc}", flush=True)
-        self._report_and_cache()
-        self._draw_overview_panels()
+        self._pass_img = None
+        self._pass_img_loaded = False
+        self._landcover_integrals = None
+        try:
+            if self._reuse_cached_placements():
+                return
+            self._unpack_prep()
+            if self._finish_if_empty():
+                return
+            self._build_masks()
+            self._sort_farmland()
+            self._apply_seg_first()
+            self._trim_against_existing_scenery()
+            self._predict_heights()
+            self._place_detections()
+            if self.review is not None:
+                try:
+                    self._write_review_dump()
+                except Exception as exc:
+                    print(f"    [Bld review] {self.fname}: dump failed: {exc}", flush=True)
+            self._report_and_cache()
+            self._draw_overview_panels()
+        finally:
+            self._pass_img = None
+            self._landcover_integrals = None
+
+    def _ensure_pass_image(self):
+        """Decode the texture at most once across _TexturePass stages on warm runs."""
+        if self.img is not None:
+            return self.img
+        if not self._pass_img_loaded:
+            self._pass_img_loaded = True
+            _img_t = time.perf_counter()
+            self._pass_img = self.run._load_source_image(
+                self.fname, self.run._source_mode, self.run._orthophoto_dir
+            )
+            if self._pass_img is not None:
+                _record_elapsed(self.run.timings, self.file_timings, 'dds_load', _img_t)
+        return self._pass_img
+
+    def _get_landcover_integrals(self):
+        if self._landcover_integrals is None and self.veg_map is not None:
+            self._landcover_integrals = _build_landcover_integrals(self.veg_map)
+        return self._landcover_integrals
 
     def _reuse_cached_placements(self):
         """Replay a cached placement result; True when the texture needs no more work."""
@@ -11465,8 +11692,13 @@ class _TexturePass:
             ROAD_DILATE_PX_MIN,
             int(round(ROAD_EXTRA_BUFFER_M / max(self.m_per_px, 1e-6))),
         )
-        self.k_road = cv2.getStructuringElement(
-            cv2.MORPH_RECT, (road_dilate_px * 2 + 1, road_dilate_px * 2 + 1))
+        self._road_dilate_px = road_dilate_px
+        self.k_road = (
+            cv2.getStructuringElement(
+                cv2.MORPH_RECT, (road_dilate_px * 2 + 1, road_dilate_px * 2 + 1)
+            )
+            if road_dilate_px > 0 else None
+        )
 
         # Stock YOLO pre-step placements are merged in _build_masks, after
         # the blocker masks exist: they must first be checked against scenery
@@ -11537,7 +11769,8 @@ class _TexturePass:
             self.road_mask = _rasterize_roads(
                 local_separator_roads, self.lat_n, self.lat_s, self.lon_w, self.lon_e,
                 self.img_h, self.img_w, road_width_px=self.road_width_px)
-            self.road_mask = cv2.dilate(self.road_mask, self.k_road)
+            if self.k_road is not None:
+                self.road_mask = cv2.dilate(self.road_mask, self.k_road)
         else:
             self.road_mask = np.zeros((self.img_h, self.img_w), dtype=np.uint8)
 
@@ -11545,7 +11778,8 @@ class _TexturePass:
             self.rail_mask = _rasterize_roads(
                 local_rails, self.lat_n, self.lat_s, self.lon_w, self.lon_e,
                 self.img_h, self.img_w, road_width_px=self.road_width_px)
-            self.rail_mask = cv2.dilate(self.rail_mask, self.k_road)
+            if self.k_road is not None:
+                self.rail_mask = cv2.dilate(self.rail_mask, self.k_road)
         else:
             self.rail_mask = np.zeros((self.img_h, self.img_w), dtype=np.uint8)
         _record_elapsed(self.run.timings, self.file_timings, 'road_raster', _t)
@@ -11609,10 +11843,10 @@ class _TexturePass:
             _addon_blocker_mask = None
             for _m in (self.sh_bld_mask, self.custom_bld_mask, self.existing_bld_mask):
                 if _m is not None and _m.any():
-                    _addon_blocker_mask = (
-                        _m.copy() if _addon_blocker_mask is None
-                        else (_addon_blocker_mask | _m)
-                    )
+                    if _addon_blocker_mask is None:
+                        _addon_blocker_mask = _m.copy()
+                    else:
+                        _addon_blocker_mask |= _m
             if _addon_blocker_mask is not None:
                 _stock_blocked = _filter_stock_results_by_blockers(
                     self.stock_res, _addon_blocker_mask
@@ -11637,19 +11871,19 @@ class _TexturePass:
             self.file_counts['road_overlap_allowed'] = 1
 
         if self.poly_mask is not None and self.poly_mask.any():
-            self.static_occ_mask  = self.static_occ_mask | self.poly_mask
+            self.static_occ_mask |= self.poly_mask
 
         if self.mesh_water_mask is not None and self.mesh_water_mask.any():
-            self.static_occ_mask = self.static_occ_mask | self.mesh_water_mask
+            self.static_occ_mask |= self.mesh_water_mask
 
         if self.existing_bld_mask is not None and self.existing_bld_mask.any():
-            self.static_occ_mask = self.static_occ_mask | self.existing_bld_mask
+            self.static_occ_mask |= self.existing_bld_mask
 
         if self.sh_bld_mask is not None and self.sh_bld_mask.any():
-            self.static_occ_mask = self.static_occ_mask | self.sh_bld_mask
+            self.static_occ_mask |= self.sh_bld_mask
 
         if self.custom_bld_mask is not None and self.custom_bld_mask.any():
-            self.static_occ_mask = self.static_occ_mask | self.custom_bld_mask
+            self.static_occ_mask |= self.custom_bld_mask
 
         DEGREE_TOL = 1e-4
         if self.lat_n >= self.run.lat + 1 - DEGREE_TOL:   self.static_occ_mask[:edge_px,  :]  = 1
@@ -11687,12 +11921,17 @@ class _TexturePass:
         if self.stock_yolo_occupied_polys:
             for _quad in self.stock_yolo_occupied_polys:
                 cv2.fillPoly(self.building_spacing_mask, [_quad], 1)
-        self.placed_yolo_mask = np.zeros_like(self.static_occ_mask)
+        self.placed_yolo_mask = (
+            np.zeros_like(self.static_occ_mask) if self.run._obj_avoid else None
+        )
         self.fit_scratch = np.zeros_like(self.static_occ_mask)
         self.pts_this = []
         self.placed_viz_polys = []
         self.roof_color_viz_polys = []
         self.yolo_viz_polys = []
+        self._need_placed_viz = bool(
+            self.run.make_viz or self.run.verbose_log or self.run.detail_timing
+        )
         _record_elapsed(self.run.timings, self.file_timings, 'mask_apply', _t)
 
     def _sort_farmland(self):
@@ -11730,18 +11969,19 @@ class _TexturePass:
         def _agri_image():
             if not _agri_img['tried']:
                 _agri_img['tried'] = True
-                _agri_img['img'] = self.run._load_source_image(
-                    self.fname, self.run._source_mode, self.run._orthophoto_dir
-                )
+                _agri_img['img'] = self._ensure_pass_image()
             return _agri_img['img']
 
         def _agri_heights(dets):
             _himg = _agri_image()
             if self.run.height_model is None or _himg is None:
                 return [float('nan')] * len(dets)
-            return HEIGHTMODEL.predict_detection_heights(
+            got = HEIGHTMODEL.predict_detection_heights(
                 self.run.height_model, _himg, dets, self.m_per_px
             )
+            for _d, _h in zip(dets, got):
+                _d['_heightnet_raw_m'] = float(_h)
+            return got
 
         _review_before = list(detections)
         buildings, greenhouse_detections = AGRI.split_detections(
@@ -11850,11 +12090,7 @@ class _TexturePass:
         _seg_mode = _seg_first_mode()
         if _seg_mode != "off" and self.veg_map is not None:
             _t = time.perf_counter()
-            _seg_img = self.img
-            if _seg_img is None:
-                _seg_img = self.run._load_source_image(
-                    self.fname, self.run._source_mode, self.run._orthophoto_dir
-                )
+            _seg_img = self._ensure_pass_image()
             _review_before = list(self.yolo_detections)
             self.yolo_detections = _seg_first_detections(
                 self.yolo_detections, self.veg_map, _seg_img, self.m_per_px,
@@ -11978,20 +12214,7 @@ class _TexturePass:
                 if self._passes_static_gates(_hdet)
             ]
             if _height_dets:
-                _height_img = self.img
-                if _height_img is None:
-                    # Cached-YOLO path (v7+ caches are height-free): load
-                    # the texture just for the height crops, without
-                    # touching `img` so warm-run behaviour elsewhere
-                    # stays unchanged.
-                    _img_t = time.perf_counter()
-                    _height_img = self.run._load_source_image(
-                        self.fname, self.run._source_mode, self.run._orthophoto_dir
-                    )
-                    if _height_img is not None:
-                        _record_elapsed(
-                            self.run.timings, self.file_timings, 'dds_load', _img_t
-                        )
+                _height_img = self._ensure_pass_image()
                 if _height_img is not None:
                     _apply_heightnet_to_detections(
                         self.run.height_model,
@@ -12000,6 +12223,7 @@ class _TexturePass:
                         self.m_per_px,
                         region=self.run.natural_asset_region,
                         veg_map=self.veg_map,
+                        landcover_integrals=self._get_landcover_integrals(),
                     )
                     if (
                         self.roof_color_image is None and
@@ -12075,14 +12299,20 @@ class _TexturePass:
         self._pf = self.run.place_profile
         self._pf_prep = self._pf_fits = self._pf_select = self._pf_maskfill = 0.0
         self._pf_select_acc = {} if self._pf else None
-        self.placed_yolo_integral = cv2.integral(self.placed_yolo_mask, sdepth=cv2.CV_32S)
-        self.recent_yolo_mask = np.zeros_like(self.placed_yolo_mask)
+        if self.run._obj_avoid:
+            self.placed_yolo_integral = cv2.integral(self.placed_yolo_mask, sdepth=cv2.CV_32S)
+            self.recent_yolo_mask = np.zeros_like(self.placed_yolo_mask)
+            self.building_spacing_integral = cv2.integral(
+                self.building_spacing_mask, sdepth=cv2.CV_32S
+            )
+            self.recent_spacing_mask = np.zeros_like(self.building_spacing_mask)
+        else:
+            self.placed_yolo_integral = None
+            self.recent_yolo_mask = None
+            self.building_spacing_integral = None
+            self.recent_spacing_mask = None
         self.recent_yolo_marks = 0
         self.recent_yolo_rebuild_threshold = 256
-        self.building_spacing_integral = cv2.integral(
-            self.building_spacing_mask, sdepth=cv2.CV_32S
-        )
-        self.recent_spacing_mask = np.zeros_like(self.building_spacing_mask)
         self.recent_spacing_marks = 0
         self.recent_spacing_rebuild_threshold = 256
         # Place smallest detections first so the smaller one wins an
@@ -12327,6 +12557,7 @@ class _TexturePass:
                     facade_cls, self.veg_map, jx, jy, self.m_per_px,
                     lat=float(o_lat), lon=float(o_lon),
                     include_simheaven_assets=self.run.simheaven_assets_available,
+                    landcover_integrals=self._get_landcover_integrals(),
                 )
                 facade_h = _yolo_facade_height_m(
                     detection, self.height_rng, self.run.height_priors_by_class, facade_cls
@@ -12341,7 +12572,8 @@ class _TexturePass:
                         facade_path,
                         facade_h,
                     ))
-                    self.placed_viz_polys.append((ring_i.copy(), facade_cls))
+                    if self._need_placed_viz:
+                        self.placed_viz_polys.append((ring_i.copy(), facade_cls))
                     _mark_poly(self.building_spacing_mask, ring_i)
                     _mark_poly(self.large_roof_mask, ring_i)
                     if self.run._obj_avoid:
@@ -12359,7 +12591,7 @@ class _TexturePass:
                 self.file_counts[_fp_key] = self.file_counts.get(_fp_key, 0) + 1
                 self.file_counts['yolo_placed'] = self.file_counts.get('yolo_placed', 0) + 1
             _bld_class_mask = None
-            if self.large_roof_mask is not None:
+            if self.large_roof_mask is not None and self.run._obj_avoid:
                 self.building_spacing_integral = cv2.integral(
                     self.building_spacing_mask, sdepth=cv2.CV_32S
                 )
@@ -12390,7 +12622,8 @@ class _TexturePass:
                         ('invalid', None, None, detection.get('points'))
                     )
                 continue
-            self.yolo_viz_polys.append((yolo_poly.copy(), False))
+            if self.run.make_viz:
+                self.yolo_viz_polys.append((yolo_poly.copy(), False))
             jx = int(prepared_yolo['jx'])
             jy = int(prepared_yolo['jy'])
             if not (0 <= jx < self.img_w and 0 <= jy < self.img_h):
@@ -12561,18 +12794,20 @@ class _TexturePass:
                         np.array(yolo_poly, copy=True), jx, jy, heading, self.m_per_px,
                         (float(_b[1]) - float(_b[0])) * (float(_b[3]) - float(_b[2])),
                     )
-                self.placed_viz_polys.append((footprint_poly.copy(), facade_cls))
-                if object_candidate.get('roof_color_match'):
-                    roof_viz_status = "match"
-                elif detection.get('roof_color') is not None:
-                    roof_viz_status = "fallback"
-                else:
-                    roof_viz_status = "unavailable"
-                self.roof_color_viz_polys.append((
-                    footprint_poly.copy(),
-                    roof_viz_status,
-                    _asset_roof_viz_rgb(asset),
-                ))
+                if self._need_placed_viz:
+                    self.placed_viz_polys.append((footprint_poly.copy(), facade_cls))
+                if self.run.make_viz:
+                    if object_candidate.get('roof_color_match'):
+                        roof_viz_status = "match"
+                    elif detection.get('roof_color') is not None:
+                        roof_viz_status = "fallback"
+                    else:
+                        roof_viz_status = "unavailable"
+                    self.roof_color_viz_polys.append((
+                        footprint_poly.copy(),
+                        roof_viz_status,
+                        _asset_roof_viz_rgb(asset),
+                    ))
                 # The facade fallback of a later (bigger) detection must see
                 # this object; the tile-wide dedup only drops objects. The
                 # incremental marks feed per-candidate self-avoidance only.
@@ -12647,6 +12882,7 @@ class _TexturePass:
                         lat=float(o_lat),
                         lon=float(o_lon),
                         include_simheaven_assets=self.run.simheaven_assets_available,
+                        landcover_integrals=self._get_landcover_integrals(),
                     )
                     _facade = (
                         _pixel_ring_to_latlon(
@@ -12660,7 +12896,8 @@ class _TexturePass:
                     self.run.placed_facades.append(_facade)
                     if self.run._seam_owner:
                         self._record_seam_piece(_facade, detection)
-                    self.placed_viz_polys.append((yolo_poly.copy(), facade_cls))
+                    if self._need_placed_viz:
+                        self.placed_viz_polys.append((yolo_poly.copy(), facade_cls))
                     _mark_poly(self.building_spacing_mask, yolo_poly)
                     if self.run._obj_avoid:
                         cv2.fillPoly(self.recent_spacing_mask, [np.int32(yolo_poly)], 1)
@@ -12685,7 +12922,8 @@ class _TexturePass:
                         "no_asset:" + str(object_status) + "+" + status_key[len("yolo_"):],
                     )
 
-            self.yolo_viz_polys[-1] = (yolo_poly.copy(), placed_direct_detection)
+            if self.run.make_viz:
+                self.yolo_viz_polys[-1] = (yolo_poly.copy(), placed_direct_detection)
             # The placed-OBB mask and the incremental occupancy
             # integrals are only consumed by the overlap-avoidance
             # paths (OBB dedup + selector occupancy), both skipped
@@ -12853,11 +13091,8 @@ class _TexturePass:
         # metric to watch when tuning overlap removal vs. coverage.
         if self.placed_viz_polys:
             _placed_mask = np.zeros((self.img_h, self.img_w), dtype=np.uint8)
-            cv2.fillPoly(
-                _placed_mask,
-                [np.int32(np.asarray(_p)) for _p, _cls in self.placed_viz_polys],
-                1,
-            )
+            for _p, _cls in self.placed_viz_polys:
+                cv2.fillPoly(_placed_mask, [np.int32(np.asarray(_p))], 1)
             placed_pct = 100.0 * float(cv2.countNonZero(_placed_mask)) / float(self.img_w * self.img_h)
         else:
             placed_pct = 0.0
@@ -12923,11 +13158,9 @@ class _TexturePass:
         if self.run.make_viz and self.run.composite is not None:
             _t_viz = time.perf_counter()
             if self.img is None:
-                _img_t = time.perf_counter()
-                self.img = self.run._load_source_image(self.fname, self.run._source_mode, self.run._orthophoto_dir)
+                self.img = self._ensure_pass_image()
                 if self.img is None:
                     return
-                _record_elapsed(self.run.timings, self.file_timings, 'dds_load', _img_t)
             panel_x, panel_y, size = self.run._overview_panel(self.fname)
             scale = size / self.img_w
             panel = np.array(Image.fromarray(self.img).resize((size, size), Image.LANCZOS))

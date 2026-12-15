@@ -24,37 +24,37 @@ def recut_water_tris(node_coords, tri_idx, tri_types):
     # Fill node types using a boolean or on a bit field.
     # Coastline nodes are those that will have both a land and water bits set. 
     # Assumes that tri_types[n] is already in the range {0, 1, 2}
-    node_types = numpy.zeros(nbr_nodes, dtype = numpy.uint8)
-    for i in range(nbr_tris):
-        t = 1 << tri_types[i]
-        node_types[tri_idx[3 * i + 0]] |= t 
-        node_types[tri_idx[3 * i + 1]] |= t 
-        node_types[tri_idx[3 * i + 2]] |= t
+    tri_idx_arr = numpy.asarray(tri_idx)
+    tri_idx_2d = tri_idx_arr.reshape(nbr_tris, 3)
+    tri_bits = numpy.left_shift(numpy.uint8(1), numpy.asarray(tri_types, dtype=numpy.uint8))
+    node_types = numpy.zeros(nbr_nodes, dtype=numpy.uint8)
+    numpy.bitwise_or.at(node_types, tri_idx_2d[:, 0], tri_bits)
+    numpy.bitwise_or.at(node_types, tri_idx_2d[:, 1], tri_bits)
+    numpy.bitwise_or.at(node_types, tri_idx_2d[:, 2], tri_bits)
     node_is_coast = ((node_types & 1) != 0) & ((node_types & 6) != 0)
 
     # Count the number of coastline tris (i.e. with at least one coastline vtx)
     # The latter are the only ones with a potential recut).
-    tri_is_coast = numpy.zeros(nbr_tris, dtype = bool)
-    for i in range(nbr_tris):
-        tri_is_coast[i] |= node_is_coast[tri_idx[3 * i + 0]]
-        tri_is_coast[i] |= node_is_coast[tri_idx[3 * i + 1]]
-        tri_is_coast[i] |= node_is_coast[tri_idx[3 * i + 2]]
-    coast_tri_count = numpy.sum(tri_is_coast)
+    tri_is_coast = (
+        node_is_coast[tri_idx_2d[:, 0]]
+        | node_is_coast[tri_idx_2d[:, 1]]
+        | node_is_coast[tri_idx_2d[:, 2]]
+    )
+    coast_tris = numpy.flatnonzero(tri_is_coast)
+    coast_tri_count = int(len(coast_tris))
 
     # Classify edges of coastline tris
     edge_type = {}
-    for i in range(nbr_tris):
-        if not tri_is_coast[i]:
-            continue
-        t = 1 << tri_types[i]
-        (a,b,c) = tri_idx[3 * i: 3 * i + 3]
-        for (m,n) in ((a,b), (b,c), (c,a)):
-            if (m,n) in edge_type or (n,m) in edge_type:
-                edge_type[(m,n)] |= t
-                edge_type[(n,m)] |= t
+    for i in coast_tris:
+        t = int(tri_bits[i])
+        a, b, c = int(tri_idx_2d[i, 0]), int(tri_idx_2d[i, 1]), int(tri_idx_2d[i, 2])
+        for m, n in ((a, b), (b, c), (c, a)):
+            if (m, n) in edge_type or (n, m) in edge_type:
+                edge_type[(m, n)] |= t
+                edge_type[(n, m)] |= t
             else:
-                edge_type[(m,n)] = t
-                edge_type[(n,m)] = t
+                edge_type[(m, n)] = t
+                edge_type[(n, m)] = t
 
     # Copy and increase size for node_coords, node_types, node_is_coast
     node_max_count = nbr_nodes + 3 * coast_tri_count
@@ -91,8 +91,9 @@ def recut_water_tris(node_coords, tri_idx, tri_types):
     # Cut the tris that need to.
     # When cutting a tri, its place in tri_idx is taken by one of the 
     # newly created ones, and the other ones are appended at the end.
-    for i in range(nbr_tris):
-        if not tri_types[i] or not tri_is_coast[i]:
+    for i in coast_tris:
+        i = int(i)
+        if not tri_types[i]:
             continue
         (a,b,c) = tri_idx[3 * i: 3 * i + 3]
         C = (a,b) in edge_cut
@@ -187,7 +188,7 @@ def recut_water_tris(node_coords, tri_idx, tri_types):
 def compute_depth_ratio_bounds_from_masks(
         nbr_nodes, node_coords, node_types, tile):
 
-    water_nodes = [n for n in range(nbr_nodes) if (node_types[n] & 4 != 0)]
+    water_nodes = numpy.flatnonzero((node_types[:nbr_nodes] & 4) != 0)
 
     node_bathy = 255 * numpy.ones(nbr_nodes, dtype = numpy.uint8)
 

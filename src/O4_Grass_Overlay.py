@@ -842,24 +842,40 @@ def _pass1(src):
     """Masks and the colour field of one texture (kept in memory, packed)."""
     key, path, bbox, excl, cls_path = src
     s = _W["settings"]
-    try:
-        img = np.asarray(Image.open(path).convert("RGB"))
-        cls = np.load(cls_path)
-    except Exception as exc:              # unreadable disk sectors etc.: skip, don't abort
-        return {"skip": f"{key}: {exc}"}
     tlat, tlon = _W["lat"], _W["lon"]
     lat_s, lon_w, lat_n, lon_e = bbox
-    h0, w0 = img.shape[:2]
-    mpp0 = (lon_e - lon_w) * 111320 * math.cos(math.radians(0.5 * (lat_s + lat_n))) / w0
-    f = fine_factor(mpp0, s.fine_m)
+    try:
+        # Read dimensions from the image header first so textures outside the
+        # airport zone skip decoding the full 4K DDS and loading cls_path.
+        with Image.open(path) as im_hdr:
+            w0, h0 = im_hdr.size
+            mpp0 = (lon_e - lon_w) * 111320 * math.cos(math.radians(0.5 * (lat_s + lat_n))) / w0
+            f = fine_factor(mpp0, s.fine_m)
+            h, w = (h0 // f, w0 // f) if f > 1 else (h0, w0)
+            mpp = mpp0 * f
+            c = max(1, int(round(s.coarse_m / mpp)))
+            hc, wc = -(-h // c), -(-w // c)
+            if s.full_tile:
+                zone_c = np.ones((hc, wc), bool)
+            else:
+                zone_c = airport_zone(_W["airports"], bbox, hc, wc, mpp * c, s.airport_buffer_m)
+            if not zone_c.any():
+                return {"skip": None}
+            if im_hdr.mode != "RGB":
+                img = np.asarray(im_hdr.convert("RGB"))
+            else:
+                img = np.asarray(im_hdr)
+        cls_raw = np.load(cls_path, mmap_mode="r")
+        if f > 1 and cls_raw.shape[:2] == (h0, w0):
+            cls = np.array(cls_raw[f // 2::f, f // 2::f][:h, :w])
+        else:
+            cls = np.array(cls_raw)
+    except Exception as exc:              # unreadable disk sectors etc.: skip, don't abort
+        return {"skip": f"{key}: {exc}"}
     if f > 1:
-        img = cv2.resize(img, (w0 // f, h0 // f), interpolation=cv2.INTER_AREA)
-    h, w = img.shape[:2]
-    if f > 1 and cls.shape[:2] == (h0, w0):
-        cls = cls[f // 2::f, f // 2::f][:h, :w]
+        img = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
     if cls.shape[:2] != (h, w):           # stored already downsampled, or at another scale
         cls = cv2.resize(cls, (w, h), interpolation=cv2.INTER_NEAREST)
-    mpp = mpp0 * f
     ym_n, ym_s = merc_y(lat_n), merc_y(lat_s)
     lons = lon_w + (np.arange(w) + 0.5) / w * (lon_e - lon_w)
     lats = inv_merc(ym_n + (np.arange(h) + 0.5) / h * (ym_s - ym_n))
@@ -867,14 +883,6 @@ def _pass1(src):
     owned = np.ones((h, w), bool)
     for fx0, fy0, fx1, fy1 in excl:       # parts of the footprint another texture owns
         owned[int(round(fy0 * h)):int(round(fy1 * h)), int(round(fx0 * w)):int(round(fx1 * w))] = False
-    c = max(1, int(round(s.coarse_m / mpp)))
-    hc, wc = -(-h // c), -(-w // c)
-    if s.full_tile:
-        zone_c = np.ones((hc, wc), bool)
-    else:
-        zone_c = airport_zone(_W["airports"], bbox, hc, wc, mpp * c, s.airport_buffer_m)
-    if not zone_c.any():
-        return {"skip": None}
     # Where a scenery pack drapes its own photo, the sim shows that photo, not
     # the ortho: colour and the built/green tests read it instead.  The
     # SegFormer classes stay the ortho's.

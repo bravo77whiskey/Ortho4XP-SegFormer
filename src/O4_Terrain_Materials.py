@@ -145,12 +145,12 @@ def _weights(rgb):
     concrete = np.clip(grey - bright - asphalt, 0, 1)
     soil = np.clip(1 - veg - grey, 0, 1)
     ws = [veg, soil, asphalt, concrete, bright]
-    return ws, np.maximum(veg + soil + asphalt + concrete + bright, 1e-6)
+    return ws, np.maximum(veg + soil + asphalt + concrete + bright, 1e-6), lum
 
 
 def surface_weights(rgb):
     """Soft per-pixel weights for each surface type; rgb float 0..1, HxWx3."""
-    ws, total = _weights(np.asarray(rgb, np.float32))
+    ws, total, _lum = _weights(np.asarray(rgb, np.float32))
     return np.stack(ws, -1) / total[..., None]
 
 
@@ -186,13 +186,12 @@ def material_map(rgb, relief=RELIEF_DEFAULT, blur=1.5, heights=None, m_per_px=No
     With ``heights`` (metres, the map's size) and ``m_per_px``, the slopes of
     that surface are added to the relief (relief from real heights)."""
     rgb = np.asarray(rgb, np.float32)
-    ws, total = _weights(rgb)
+    ws, total, lum = _weights(rgb)
     gloss = sum(w * v for w, v in zip(ws, _GLOSS)) / total
     f0 = sum(w * v for w, v in zip(ws, _F0)) / total
     del ws, total
     h, wd = rgb.shape[:2]
     if relief > 0:
-        lum = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
         img = Image.fromarray((lum * 255).astype(np.uint8))
         base = np.asarray(img.filter(ImageFilter.GaussianBlur(8)), np.float32) / 255
         fine = np.asarray(img.filter(ImageFilter.GaussianBlur(blur)), np.float32) / 255
@@ -241,10 +240,15 @@ def save_tga(arr, path):
     hdr[14:16] = h.to_bytes(2, "little")
     hdr[16] = 8 * c
     hdr[17] = 0x20 | (8 if c == 4 else 0)
-    px = arr[..., [2, 1, 0, 3] if c == 4 else [2, 1, 0]]
+    px = np.empty_like(arr)
+    px[..., 0] = arr[..., 2]
+    px[..., 1] = arr[..., 1]
+    px[..., 2] = arr[..., 0]
+    if c == 4:
+        px[..., 3] = arr[..., 3]
     with open(path, "wb") as f:
         f.write(hdr)
-        f.write(np.ascontiguousarray(px).tobytes())
+        px.tofile(f)
 
 
 def _relief_code(relief):
@@ -429,6 +433,7 @@ def finalize_tile(build_dir, relief, converter, workers=4, add_missing=False, pr
     if not os.path.isdir(ter_dir):
         return stats
     jobs = []
+    referenced = set()
     for name in sorted(os.listdir(ter_dir)):
         if not name.lower().endswith(".ter"):
             continue
@@ -439,13 +444,16 @@ def finalize_tile(build_dir, relief, converter, workers=4, add_missing=False, pr
         except OSError:
             continue
         lines, _ = _split_ter(text)
+        normal = [l for l in lines if l.startswith("TEXTURE_NORMAL ")]
+        if normal:
+            for l in normal:
+                referenced.add(os.path.basename(l.split()[-1]).lower())
         if not is_land_ter(name, lines):
             continue
         base = ter_base_texture(lines)
         if not base or not base.startswith("../textures/"):
             continue
         tex_name = base[len("../textures/"):]
-        normal = [l for l in lines if l.startswith("TEXTURE_NORMAL ")]
         ours = ter_lines(tex_name)[0]
         if normal and normal[0].strip() != ours:
             stats["skipped"] += 1                    # someone else's map
@@ -457,7 +465,8 @@ def finalize_tile(build_dir, relief, converter, workers=4, add_missing=False, pr
     def one(job):
         path, text, tex_name, has_lines = job
         tex_path = os.path.join(tex_dir, tex_name)
-        map_path = os.path.join(tex_dir, map_file_name(tex_name))
+        map_name = map_file_name(tex_name)
+        map_path = os.path.join(tex_dir, map_name)
         making = make and not (should_stop and should_stop())
         if map_is_current(map_path, tex_path, relief) or (not making and os.path.isfile(map_path)):
             result = "kept"
@@ -465,27 +474,59 @@ def finalize_tile(build_dir, relief, converter, workers=4, add_missing=False, pr
                                                      relief, converter):
             result = "made"
         elif os.path.isfile(map_path):
-            return "failed"                          # an older map is better than none
+            return "failed", None                    # an older map is better than none
         else:
             if has_lines:                            # never point X-Plane at a missing file
                 _write_text(path, strip_ter_lines(text, tex_name))
-                return "removed"
-            return "failed"
+                return "removed", ("remove", map_name.lower())
+            return "failed", None
         if not has_lines:
             _write_text(path, add_ter_lines(text, tex_name))
-            return result + "+added"
-        return result
+            return result + "+added", ("add", map_name.lower())
+        return result, None
 
     if jobs:
+        removed_maps = set()
+        added_maps = set()
         with ThreadPoolExecutor(max(1, int(workers))) as ex:
-            for i, res in enumerate(ex.map(one, jobs), 1):
+            for i, (res, ref_delta) in enumerate(ex.map(one, jobs), 1):
                 for part in res.split("+"):
                     stats[part] += 1
+                if ref_delta is not None:
+                    action, mname = ref_delta
+                    if action == "add":
+                        added_maps.add(mname)
+                    else:
+                        removed_maps.add(mname)
                 if log and (i % 50 == 0 and i < len(jobs)):
                     log(f"   Terrain material maps: {i}/{len(jobs)} textures checked")
+        referenced.update(added_maps)
+        if removed_maps:
+            # Recompute only if any .ter actually stripped its TEXTURE_NORMAL line,
+            # in case another .ter still references the same map.
+            stats["pruned"] = prune_tile(build_dir) if prune else 0
+            return stats
     if prune:
-        stats["pruned"] = prune_tile(build_dir)
+        stats["pruned"] = _prune_unreferenced(tex_dir, referenced)
     return stats
+
+
+def _prune_unreferenced(tex_dir, referenced):
+    if not os.path.isdir(tex_dir):
+        return 0
+    n = 0
+    for name in os.listdir(tex_dir):
+        if not is_map_name(name) or name.lower() in referenced:
+            continue
+        path = os.path.join(tex_dir, name)
+        if map_mark(path) is None:                       # not ours
+            continue
+        try:
+            os.remove(path)
+            n += 1
+        except OSError:
+            pass
+    return n
 
 
 def prune_tile(build_dir):
@@ -506,19 +547,7 @@ def prune_tile(build_dir):
                             referenced.add(os.path.basename(line.split()[-1]).lower())
             except OSError:
                 continue
-    n = 0
-    for name in os.listdir(tex_dir):
-        if not is_map_name(name) or name.lower() in referenced:
-            continue
-        path = os.path.join(tex_dir, name)
-        if map_mark(path) is None:                       # not ours
-            continue
-        try:
-            os.remove(path)
-            n += 1
-        except OSError:
-            pass
-    return n
+    return _prune_unreferenced(tex_dir, referenced)
 
 
 def retrofit_tile(build_dir, relief=RELIEF_DEFAULT, converter=None, workers=4, log=None):

@@ -47,8 +47,12 @@ def _remove_small(mask, mpp, min_area_m2):
     return keep[labels]
 
 
-def _coherence(gx, gy, metres, mpp):
-    xx, yy, xy = [_mean(v, metres, mpp) for v in (gx * gx, gy * gy, gx * gy)]
+def _coherence_from_tensors(st_3ch, metres, mpp):
+    size = max(3, int(round(metres / mpp)) | 1)
+    blurred = cv2.blur(st_3ch, (size, size), borderType=cv2.BORDER_REFLECT)
+    xx = blurred[..., 0]
+    yy = blurred[..., 1]
+    xy = blurred[..., 2]
     return np.sqrt((xx - yy) ** 2 + 4 * xy * xy) / (xx + yy + 1e-7)
 
 
@@ -61,10 +65,10 @@ def tree_mask(rgb, classes, mpp, *, forest_class=5, min_area_m2=MIN_AREA_M2):
     if not math.isfinite(mpp) or mpp <= 0:
         raise ValueError("metres/pixel must be positive and finite")
 
-    f = rgb.astype(np.float32) / 255
-    r, g, b = f.transpose(2, 0, 1)
-    lum = 0.299 * r + 0.587 * g + 0.114 * b
-    exg = (2 * g - r - b) / np.maximum(r + g + b, 0.06)
+    f = rgb.astype(np.float32) * np.float32(1.0 / 255.0)
+    r, g, b = f[..., 0], f[..., 1], f[..., 2]
+    lum = cv2.cvtColor(f, cv2.COLOR_RGB2GRAY)
+    exg = (2 * g - r - b) / np.maximum(r + g + b, np.float32(0.06))
     green = (exg > 0.065) & (g > r * 1.025) & (g > b * 1.08) & (lum > 0.055)
     green_share = _mean(green, 12, mpp)
     smooth = cv2.GaussianBlur(lum, (0, 0), max(0.45, 0.7 / mpp))
@@ -77,18 +81,19 @@ def tree_mask(rgb, classes, mpp, *, forest_class=5, min_area_m2=MIN_AREA_M2):
     detail = fine_energy / np.maximum(local_std, 0.004)
     gx = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3)
+    # Pack structure-tensor planes once so all three scales (22, 50, 80 m) share
+    # gx*gx, gy*gy, gx*gy and blur all 3 channels in a single OpenCV SIMD pass.
+    st_3ch = np.empty(smooth.shape + (3,), dtype=np.float32)
+    np.multiply(gx, gx, out=st_3ch[..., 0])
+    np.multiply(gy, gy, out=st_3ch[..., 1])
+    np.multiply(gx, gy, out=st_3ch[..., 2])
     eligible = green & (green_share > 0.55) & (local_mean < 0.50)
     textured = (eligible & (local_std > 0.012) & (contrast > 0.065)
-                & (detail > 0.28) & (_coherence(gx, gy, 22, mpp) < 0.80))
-    texture = _remove_small(textured, mpp, min_area_m2)
-
-    # Preserve the experiment's separate F pass, including its float32 luma.
-    lum = f @ np.array([0.299, 0.587, 0.114], np.float32)
-    smooth = cv2.GaussianBlur(lum, (0, 0), max(0.45, 0.7 / mpp))
-    gx = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3)
-    aligned = np.zeros(classes.shape, bool)
-    for metres in (50, 80):
-        aligned |= _coherence(gx, gy, metres, mpp) > 0.55
-    fill = _remove_small(texture & ~aligned, mpp, min_area_m2)
+                & (detail > 0.28) & (_coherence_from_tensors(st_3ch, 22, mpp) < 0.80))
+    aligned = (_coherence_from_tensors(st_3ch, 50, mpp) > 0.55) | (
+        _coherence_from_tensors(st_3ch, 80, mpp) > 0.55
+    )
+    # Any component smaller than min_area_m2 in `textured` stays smaller after
+    # masking by `~aligned`, so a single _remove_small pass is exact.
+    fill = _remove_small(textured & ~aligned, mpp, min_area_m2)
     return (fill | (classes == forest_class)).astype(np.uint8)

@@ -283,6 +283,8 @@ def scale_trees(text, factor_for, mesh_suffix="", spacing_m=None, spacing_min_m=
     canopy = []
     spacing = None
     for i, line in enumerate(lines):
+        if line.startswith(("VERTEX ", "VERTEX\t", "IDX ", "IDX\t", "#")):
+            continue
         parts = line.split()
         if not parts:
             continue
@@ -796,6 +798,8 @@ class ForestHeights:
                 self.exports = {}
         self._stats = {}
         self._spacing = {}
+        import threading
+        self._lock = threading.RLock()
 
     @property
     def available(self):
@@ -804,16 +808,18 @@ class ForestHeights:
     def stats(self, g8_path):
         """ForestStats of the forest X-Plane exports at ``g8_path`` (summer), or None."""
         if g8_path not in self._stats:
-            seasons = self.exports.get(g8_path) or {}
-            rel = seasons.get("sum") or seasons.get("") or next(iter(seasons.values()), None)
-            stats = None
-            if rel:
-                try:
-                    with open(os.path.join(self.xp_dir, rel), "r", encoding="utf-8", errors="ignore") as f:
-                        stats = forest_stats(f.read())
-                except OSError:
+            with self._lock:
+                if g8_path not in self._stats:
+                    seasons = self.exports.get(g8_path) or {}
+                    rel = seasons.get("sum") or seasons.get("") or next(iter(seasons.values()), None)
                     stats = None
-            self._stats[g8_path] = stats
+                    if rel:
+                        try:
+                            with open(os.path.join(self.xp_dir, rel), "r", encoding="utf-8", errors="ignore") as f:
+                                stats = forest_stats(f.read())
+                        except OSError:
+                            stats = None
+                    self._stats[g8_path] = stats
         return self._stats[g8_path]
 
     def is_seasonal(self, path):
@@ -837,31 +843,40 @@ class ForestHeights:
         g8_path = source_path(path)
         key = (g8_path,) + (tuple(parsed[1:]) if parsed else ())
         if key not in self._spacing:
-            result = None
-            seasons = self.exports.get(g8_path) or {}
-            rel = seasons.get("sum") or seasons.get("") or next(iter(seasons.values()), None)
-            if rel:
-                try:
-                    with open(os.path.join(self.xp_dir, rel), "r", encoding="utf-8",
-                              errors="ignore") as f:
-                        text = f.read()
-                except OSError:
-                    text = None
-                if text is not None and parsed:
-                    kind, height = parsed[1], parsed[2]
-                    stock = self.stock_height(g8_path) if kind == "h" else None
-                    text = (None if kind == "h" and not stock
-                            else self._copy_text(text, kind, height, stock, ""))
-                if text is not None:
-                    for line in text.splitlines():
-                        parts = line.split()
-                        if len(parts) >= 2 and parts[0] == "SPACING":
-                            try:
-                                result = float(parts[1])
-                            except ValueError:
-                                pass
-                            break
-            self._spacing[key] = result
+            with self._lock:
+                if key not in self._spacing:
+                    result = None
+                    seasons = self.exports.get(g8_path) or {}
+                    rel = seasons.get("sum") or seasons.get("") or next(iter(seasons.values()), None)
+                    if rel:
+                        try:
+                            with open(os.path.join(self.xp_dir, rel), "r", encoding="utf-8",
+                                      errors="ignore") as f:
+                                text = f.read()
+                        except OSError:
+                            text = None
+                        if text is not None and parsed:
+                            # Strip VERTEX/IDX mesh geometry before calling _copy_text:
+                            # SPACING depends only on header/TREE/TREE2/MESH_3D lines, so
+                            # this skips regex-reformatting 60k+ mesh lines per lookup.
+                            slim = "".join(
+                                ln for ln in text.splitlines(keepends=True)
+                                if not ln.lstrip().startswith(("VERTEX", "IDX"))
+                            )
+                            kind, height = parsed[1], parsed[2]
+                            stock = self.stock_height(g8_path) if kind == "h" else None
+                            text = (None if kind == "h" and not stock
+                                    else self._copy_text(slim, kind, height, stock, ""))
+                        if text is not None:
+                            for line in text.splitlines():
+                                parts = line.split()
+                                if len(parts) >= 2 and parts[0] == "SPACING":
+                                    try:
+                                        result = float(parts[1])
+                                    except ValueError:
+                                        pass
+                                    break
+                    self._spacing[key] = result
         return self._spacing[key]
 
     @staticmethod

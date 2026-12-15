@@ -2,6 +2,8 @@ import os
 import sys
 import time
 import queue
+from functools import lru_cache
+from itertools import islice
 from math import atan, ceil, floor
 import numpy
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
@@ -34,6 +36,14 @@ def mask_name_for_texture(tile, til_x_left, til_y_top, zl, *args):
         )
 ################################################################################
 
+@lru_cache(maxsize=16)
+def _load_mask_png_cached(mask_file, mtime_ns, file_size):
+    """Cache decoded legacy mask PNGs across ZL16-ZL19 sub-textures."""
+    with Image.open(mask_file) as im:
+        im.load()
+        return im.copy()
+
+
 ################################################################################
 def needs_mask(tile, til_x_left, til_y_top, zl, *args):
     if int(zl) < tile.mask_zl:
@@ -47,9 +57,11 @@ def needs_mask(tile, til_x_left, til_y_top, zl, *args):
         FNAMES.mask_dir(tile.lat, tile.lon),
         FNAMES.legacy_mask(m_til_x, m_til_y)
         )
-    if not os.path.isfile(mask_file):
+    try:
+        st = os.stat(mask_file)
+    except OSError:
         return False
-    big_img = Image.open(mask_file)
+    big_img = _load_mask_png_cached(mask_file, st.st_mtime_ns, st.st_size)
     x0 = int(rx * 4096 / factor)
     y0 = int(ry * 4096 / factor)
     small_img = big_img.crop((x0, y0, x0 + 4096 // factor, y0 + 4096 // factor))
@@ -431,24 +443,21 @@ def record_water_tris(tile):
             continue
         mesh_version = float(f_mesh.readline().strip().split()[-1])
         has_water = 7 if mesh_version >= 1.3 else 3
-        for i in range(3):
+        for _ in range(3):
             f_mesh.readline()
         nbr_pt_in = int(f_mesh.readline())
-        pt_in = numpy.zeros(5 * nbr_pt_in, "float")
-        for i in range(0, nbr_pt_in):
-            pt_in[5 * i : 5 * i + 3] = [
-                float(x) for x in f_mesh.readline().split()[:3]
-            ]
-        for i in range(0, 3):
-            f_mesh.readline()
-        for i in range(0, nbr_pt_in):
-            pt_in[5 * i + 3 : 5 * i + 5] = [
-                float(x) for x in f_mesh.readline().split()[:2]
-            ]
-        for i in range(0, 2):  # skip 2 lines
-            f_mesh.readline()
+        # Only (lon, lat) per vertex are used here; skip z and the entire normals block.
+        pt_lon = numpy.empty(nbr_pt_in, dtype=numpy.float64)
+        pt_lat = numpy.empty(nbr_pt_in, dtype=numpy.float64)
+        for i in range(nbr_pt_in):
+            parts = f_mesh.readline().split()
+            pt_lon[i] = float(parts[0])
+            pt_lat[i] = float(parts[1])
+        # Skip 3 header lines + nbr_pt_in normal lines + 2 header lines before triangle count.
+        for _ in islice(f_mesh, nbr_pt_in + 5):
+            pass
         nbr_tri_in = int(f_mesh.readline())  # read nbr of tris
-        step_stones = nbr_tri_in // 100
+        step_stones = max(1, nbr_tri_in // 100)
         percent = -1
         UI.vprint(
             2,
@@ -456,28 +465,29 @@ def record_water_tris(tile):
             + str(mesh_file_name)
             + ".",
         )
+        inland_candidates = {} if not tile.use_masks_for_inland else None
         for i in range(0, nbr_tri_in):
             if i % step_stones == 0:
                 percent += 1
                 UI.progress_bar(1, int(percent * 5 / 10))
                 if UI.stop_requested():
+                    f_mesh.close()
                     UI.exit_message_and_bottom_line()
                     return 0
-            (n1, n2, n3, tri_type) = [
-                int(x) - 1 for x in f_mesh.readline().split()[:4]
-            ]
-            tri_type += 1
-            if (
-                (not tri_type)
-                or (not (tri_type & has_water))
-                or (
-                    (tri_type & has_water) < 2 and not tile.use_masks_for_inland
-                )
-            ):
+            parts = f_mesh.readline().split()
+            n1 = int(parts[0]) - 1
+            n2 = int(parts[1]) - 1
+            n3 = int(parts[2]) - 1
+            tri_type = int(parts[3])
+            water_bits = tri_type & has_water
+            if not tri_type or not water_bits:
                 continue
-            (lon1, lat1) = pt_in[5 * n1 : 5 * n1 + 2]
-            (lon2, lat2) = pt_in[5 * n2 : 5 * n2 + 2]
-            (lon3, lat3) = pt_in[5 * n3 : 5 * n3 + 2]
+            is_inland_only = water_bits == 1 and not tile.use_masks_for_inland
+            if water_bits < 2 and not tile.use_masks_for_inland and not is_inland_only:
+                continue
+            lon1, lat1 = float(pt_lon[n1]), float(pt_lat[n1])
+            lon2, lat2 = float(pt_lon[n2]), float(pt_lat[n2])
+            lon3, lat3 = float(pt_lon[n3]), float(pt_lat[n3])
             bary_lat = (lat1 + lat2 + lat3) / 3
             bary_lon = (lon1 + lon2 + lon3) / 3
             (til_x, til_y) = GEO.wgs84_to_orthogrid(
@@ -490,148 +500,38 @@ def record_water_tris(tile):
                 or til_y > til_y_max + 16
             ):
                 continue
+            tri_tuple = (lat1, lon1, lat2, lon2, lat3, lon3)
+            if is_inland_only:
+                inland_candidates.setdefault((til_x, til_y), []).append(tri_tuple)
+                continue
             (til_x2, til_y2) = GEO.wgs84_to_orthogrid(
                 bary_lat, bary_lon, tile.mask_zl + 2
             )
             a = (til_x2 // 16) % 4
             b = (til_y2 // 16) % 4
-            if (til_x, til_y) in dico_sea:
-                dico_sea[(til_x, til_y)].append(
-                    (lat1, lon1, lat2, lon2, lat3, lon3)
-                )
-            else:
-                dico_sea[(til_x, til_y)] = [
-                    (lat1, lon1, lat2, lon2, lat3, lon3)
-                ]
+            dico_sea.setdefault((til_x, til_y), []).append(tri_tuple)
             if a == 0:
-                if (til_x - 16, til_y) in dico_sea:
-                    dico_sea[(til_x - 16, til_y)].append(
-                        (lat1, lon1, lat2, lon2, lat3, lon3)
-                    )
-                else:
-                    dico_sea[(til_x - 16, til_y)] = [
-                        (lat1, lon1, lat2, lon2, lat3, lon3)
-                    ]
+                dico_sea.setdefault((til_x - 16, til_y), []).append(tri_tuple)
                 if b == 0:
-                    if (til_x - 16, til_y - 16) in dico_sea:
-                        dico_sea[(til_x - 16, til_y - 16)].append(
-                            (lat1, lon1, lat2, lon2, lat3, lon3)
-                        )
-                    else:
-                        dico_sea[(til_x - 16, til_y - 16)] = [
-                            (lat1, lon1, lat2, lon2, lat3, lon3)
-                        ]
+                    dico_sea.setdefault((til_x - 16, til_y - 16), []).append(tri_tuple)
                 elif b == 3:
-                    if (til_x - 16, til_y + 16) in dico_sea:
-                        dico_sea[(til_x - 16, til_y + 16)].append(
-                            (lat1, lon1, lat2, lon2, lat3, lon3)
-                        )
-                    else:
-                        dico_sea[(til_x - 16, til_y + 16)] = [
-                            (lat1, lon1, lat2, lon2, lat3, lon3)
-                        ]
+                    dico_sea.setdefault((til_x - 16, til_y + 16), []).append(tri_tuple)
             elif a == 3:
-                if (til_x + 16, til_y) in dico_sea:
-                    dico_sea[(til_x + 16, til_y)].append(
-                        (lat1, lon1, lat2, lon2, lat3, lon3)
-                    )
-                else:
-                    dico_sea[(til_x + 16, til_y)] = [
-                        (lat1, lon1, lat2, lon2, lat3, lon3)
-                    ]
+                dico_sea.setdefault((til_x + 16, til_y), []).append(tri_tuple)
                 if b == 0:
-                    if (til_x + 16, til_y - 16) in dico_sea:
-                        dico_sea[(til_x + 16, til_y - 16)].append(
-                            (lat1, lon1, lat2, lon2, lat3, lon3)
-                        )
-                    else:
-                        dico_sea[(til_x + 16, til_y - 16)] = [
-                            (lat1, lon1, lat2, lon2, lat3, lon3)
-                        ]
+                    dico_sea.setdefault((til_x + 16, til_y - 16), []).append(tri_tuple)
                 elif b == 3:
-                    if (til_x + 16, til_y + 16) in dico_sea:
-                        dico_sea[(til_x + 16, til_y + 16)].append(
-                            (lat1, lon1, lat2, lon2, lat3, lon3)
-                        )
-                    else:
-                        dico_sea[(til_x + 16, til_y + 16)] = [
-                            (lat1, lon1, lat2, lon2, lat3, lon3)
-                        ]
+                    dico_sea.setdefault((til_x + 16, til_y + 16), []).append(tri_tuple)
             if b == 0:
-                if (til_x, til_y - 16) in dico_sea:
-                    dico_sea[(til_x, til_y - 16)].append(
-                        (lat1, lon1, lat2, lon2, lat3, lon3)
-                    )
-                else:
-                    dico_sea[(til_x, til_y - 16)] = [
-                        (lat1, lon1, lat2, lon2, lat3, lon3)
-                    ]
+                dico_sea.setdefault((til_x, til_y - 16), []).append(tri_tuple)
             elif b == 3:
-                if (til_x, til_y + 16) in dico_sea:
-                    dico_sea[(til_x, til_y + 16)].append(
-                        (lat1, lon1, lat2, lon2, lat3, lon3)
-                    )
-                else:
-                    dico_sea[(til_x, til_y + 16)] = [
-                        (lat1, lon1, lat2, lon2, lat3, lon3)
-                    ]
+                dico_sea.setdefault((til_x, til_y + 16), []).append(tri_tuple)
         f_mesh.close()
-        if not tile.use_masks_for_inland:
+        if inland_candidates:
             UI.vprint(2, "   Taking care of inland water near shoreline")
-            f_mesh = open(mesh_file_name, "r")
-            for i in range(0, 4):
-                f_mesh.readline()
-            nbr_pt_in = int(f_mesh.readline())
-            for i in range(0, 2 * nbr_pt_in + 5):
-                f_mesh.readline()
-            nbr_tri_in = int(f_mesh.readline())  # read nbr of tris
-            step_stones = nbr_tri_in // 100
-            percent = -1
-            for i in range(0, nbr_tri_in):
-                if i % step_stones == 0:
-                    percent += 1
-                    UI.progress_bar(1, int(percent * 5 / 10))
-                    if UI.stop_requested():
-                        UI.exit_message_and_bottom_line()
-                        return 0
-                (n1, n2, n3, tri_type) = [
-                    int(x) - 1 for x in f_mesh.readline().split()[:4]
-                ]
-                tri_type += 1
-                if not (tri_type & has_water) == 1:
-                    continue
-                (lon1, lat1) = pt_in[5 * n1 : 5 * n1 + 2]
-                (lon2, lat2) = pt_in[5 * n2 : 5 * n2 + 2]
-                (lon3, lat3) = pt_in[5 * n3 : 5 * n3 + 2]
-                bary_lat = (lat1 + lat2 + lat3) / 3
-                bary_lon = (lon1 + lon2 + lon3) / 3
-                (til_x, til_y) = GEO.wgs84_to_orthogrid(
-                    bary_lat, bary_lon, tile.mask_zl
-                )
-                if (
-                    til_x < til_x_min - 16
-                    or til_x > til_x_max + 16
-                    or til_y < til_y_min - 16
-                    or til_y > til_y_max + 16
-                ):
-                    continue
-                (til_x2, til_y2) = GEO.wgs84_to_orthogrid(
-                    bary_lat, bary_lon, tile.mask_zl + 2
-                )
-                a = (til_x2 // 16) % 4
-                b = (til_y2 // 16) % 4
-                # Here an inland water tri is added ONLY if sea water tri were 
-                # already added for this mask extent
-                if (til_x, til_y) in dico_sea:
-                    if (til_x, til_y) in dico_inland:
-                        dico_inland[(til_x, til_y)].append(
-                            (lat1, lon1, lat2, lon2, lat3, lon3)
-                        )
-                    else:
-                        dico_inland[(til_x, til_y)] = [
-                            (lat1, lon1, lat2, lon2, lat3, lon3)
-                        ]
-            f_mesh.close()
+            for key, tris in inland_candidates.items():
+                if key in dico_sea:
+                    dico_inland.setdefault(key, []).extend(tris)
     
     return (dico_sea, dico_inland)
 ################################################################################
@@ -656,17 +556,29 @@ def blur_mask(img_array, tile, sea_level):
         blur_width = [L / pxscal for L in tile.masks_width]
     # Sand mode
     if tile.masking_mode == "sand" and blur_width:
-        # convolution with a hat function
-        b_img_array = numpy.array(img_array)
-        kernel = numpy.array(range(1, 2 * blur_width))
-        kernel[blur_width:] = range(blur_width - 1, 0, -1)
-        kernel = kernel / blur_width ** 2
-        for i in range(0, len(b_img_array)):
-            b_img_array[i] = numpy.convolve(b_img_array[i], kernel, "same")
-        b_img_array = b_img_array.transpose()
-        for i in range(0, len(b_img_array)):
-            b_img_array[i] = numpy.convolve(b_img_array[i], kernel, "same")
-        b_img_array = b_img_array.transpose()
+        # Exact O(HW) separable hat convolution via two in-place cumulative-sum
+        # box passes per axis (matches convolve(..., [1..w..1]/w^2, "same")).
+        w = int(blur_width)
+        w2 = w * w
+        cs_dtype = (
+            numpy.int32
+            if 255 * w * max(img_array.shape) < (1 << 31) - 1
+            else numpy.int64
+        )
+
+        def _hat_1d_axis1(arr):
+            h, n = arr.shape
+            buf = numpy.zeros((h, n + 2 * w - 1), dtype=cs_dtype)
+            buf[:, w : w + n] = arr
+            numpy.cumsum(buf, axis=1, out=buf)
+            buf[:, 1 : n + w] = buf[:, w:] - buf[:, :-w]
+            buf[:, 0] = 0
+            s = buf[:, : n + w]
+            numpy.cumsum(s, axis=1, out=s)
+            return ((s[:, w:] - s[:, :-w]) // w2).astype(img_array.dtype)
+
+        b_img_array = _hat_1d_axis1(img_array)
+        b_img_array = _hat_1d_axis1(b_img_array.T).T
         b_img_array = 2 * numpy.minimum(b_img_array, 127)
         b_img_array = numpy.array(b_img_array, dtype=numpy.uint8)
     # Rocks mode

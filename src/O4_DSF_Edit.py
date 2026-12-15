@@ -121,6 +121,45 @@ class DsfFile:
         with open(path, "rb") as handle:
             return cls(handle.read())
 
+    @classmethod
+    def read_definitions_fast(cls, path):
+        """Read only the DEFN string tables without loading CMDS/POOL or hashing."""
+        with open(path, "rb") as handle:
+            hdr = handle.read(_HEADER_LEN)
+            if len(hdr) < _HEADER_LEN or hdr[:8] != MAGIC:
+                raise DsfError("not a DSF (missing XPLNEDSF magic)")
+            version = struct.unpack_from("<I", hdr, 8)[0]
+            if version != VERSION:
+                raise DsfError(f"unsupported DSF version {version}")
+            handle.seek(0, 2)
+            body_end = handle.tell() - _FOOTER_LEN
+            if body_end < _HEADER_LEN:
+                raise DsfError("file is too small to be a DSF")
+            pos = _HEADER_LEN
+            handle.seek(pos)
+            tables = {kind: [] for kind in DEFINITION_ATOMS}
+            while pos + 8 <= body_end:
+                atom_hdr = handle.read(8)
+                if len(atom_hdr) < 8:
+                    break
+                atom_id, atom_size = struct.unpack("<4sI", atom_hdr)
+                if atom_size < 8 or pos + atom_size > body_end:
+                    raise DsfError(f"corrupt atom {atom_id!r} length {atom_size}")
+                if atom_id == ATOM_DEFN:
+                    payload = handle.read(atom_size - 8)
+                    child_map = {
+                        cid: payload[cs:ce]
+                        for cid, cs, ce, _ in _walk(payload, 0, len(payload))
+                    }
+                    for kind, cid in DEFINITION_ATOMS.items():
+                        raw = child_map.get(cid)
+                        if raw:
+                            tables[kind] = _split_strings(raw)
+                    return tables
+                pos += atom_size
+                handle.seek(pos)
+            return tables
+
     def _children(self, container_id):
         for atom_id, payload in self._atoms:
             if atom_id == container_id:

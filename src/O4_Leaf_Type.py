@@ -319,6 +319,26 @@ class LeafGrid:
         r, c, ok = self.index(lat, lon)
         return np.where(ok, self.codes[r, c], NONE).astype(np.uint8)
 
+    def sample_scalar(self, lat, lon):
+        h, w = self.codes.shape
+        col = int(math.floor((float(lon) - self.west) / self.dx))
+        row = int(math.floor((self.north - float(lat)) / self.dy))
+        if 0 <= row < h and 0 <= col < w:
+            return int(self.codes[row, col])
+        return NONE
+
+    def sample_separable(self, lat_rows, lon_cols):
+        """Sample a rectilinear (len(lat_rows), len(lon_cols)) grid without 2D meshes."""
+        h, w = self.codes.shape
+        rows = np.floor((self.north - np.asarray(lat_rows)) / self.dy).astype(np.int64)
+        cols = np.floor((np.asarray(lon_cols) - self.west) / self.dx).astype(np.int64)
+        ok_r = (rows >= 0) & (rows < h)
+        ok_c = (cols >= 0) & (cols < w)
+        vals = self.codes[rows.clip(0, h - 1)[:, None], cols.clip(0, w - 1)[None, :]]
+        if ok_r.all() and ok_c.all():
+            return vals.astype(np.uint8, copy=False)
+        return np.where(ok_r[:, None] & ok_c[None, :], vals, NONE).astype(np.uint8)
+
     def window(self, south, north, west, east):
         """Return the sub-grid covering the bounds (clipped to this grid)."""
         h, w = self.codes.shape
@@ -763,13 +783,11 @@ class TileLeafTypes:
         rows = int(min(MAX_ANALYSIS_PX, max(16, round(height_m / ANALYSIS_M))))
         lat_rows = _mercator_row_lats(lat_n, lat_s, rows)
         lon_cols = lon_w + (np.arange(cols) + 0.5) / cols * (lon_e - lon_w)
-        LATS = np.repeat(lat_rows[:, None], cols, 1)
-        LONS = np.repeat(lon_cols[None, :], rows, 0)
 
         px = np.zeros((rows, cols), np.uint8)
         for name in self.chain:
             img = (self._osm_image(lon_w, lon_e, lat_n, lat_s, rows, cols)
-                   if name == "OSM-explicit" else self.grids[name].sample(LATS, LONS))
+                   if name == "OSM-explicit" else self.grids[name].sample_separable(lat_rows, lon_cols))
             np.copyto(px, img, where=(px == 0) & (img > 0))
         if (px == 0).any():
             m_lat = FILL_LIMIT_M / 110540.0
@@ -781,7 +799,7 @@ class TileLeafTypes:
                 filled = win.filled(FILL_LIMIT_M) if win is not None else None
                 if filled is None:
                     continue
-                img = filled.sample(LATS, LONS)
+                img = filled.sample_separable(lat_rows, lon_cols)
                 np.copyto(px, img, where=(px == 0) & (img > 0))
                 if not (px == 0).any():
                     break
@@ -790,10 +808,12 @@ class TileLeafTypes:
         lab_m = max(1e-3, 0.5 * (width_m / cols + height_m / rows))
         k = max(1, int(round(SMOOTH_M / lab_m)))
         ksize = (2 * k + 1, 2 * k + 1)
-        b = cv2.boxFilter((px == BROAD).astype(np.float32), -1, ksize)
-        c = cv2.boxFilter((px == CONI).astype(np.float32), -1, ksize)
-        m = cv2.boxFilter((px == MIXED).astype(np.float32), -1, ksize)
-        bf = (b + 0.5 * m) / np.maximum(1e-6, b + c + m)
+        # Every pixel is in {BROAD=1, CONI=2, MIXED=3}, so b + c + m == 1 and
+        # bf = boxFilter(BROAD -> 1.0, CONI -> 0.0, MIXED -> 0.5) in one pass.
+        bf_lut = np.zeros(4, dtype=np.float32)
+        bf_lut[BROAD] = 1.0
+        bf_lut[MIXED] = 0.5
+        bf = cv2.boxFilter(bf_lut[px], -1, ksize)
         zone = np.where(bf >= BROAD_HI, BROAD, np.where(bf <= BROAD_LO, CONI, MIXED)).astype(np.uint8)
         return cv2.resize(zone, (int(out_w), int(out_h)), interpolation=cv2.INTER_NEAREST)
 
@@ -962,7 +982,7 @@ class XPForestMapper:
 
     def band_at(self, lon, lat):
         if self.grid is not None:
-            bid = int(self.grid.sample(lat, lon))
+            bid = self.grid.sample_scalar(lat, lon)
             if bid:
                 return band_name(bid)
         return band_name(self.fallback_band)

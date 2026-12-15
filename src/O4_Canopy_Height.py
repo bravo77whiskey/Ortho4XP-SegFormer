@@ -199,6 +199,17 @@ class _HeightNet:
                 self.decode_head = NET.DPTHead(
                     classify=True, in_channels=(1280,) * 4, embed_dims=1280,
                     post_process_channels=[160, 320, 640, 1280])
+                bins_m = 10.0 * torch.linspace(
+                    self.decode_head.min_depth,
+                    self.decode_head.max_depth,
+                    self.decode_head.n_bins,
+                )
+                rows = [bins_m] + [(bins_m >= level).to(bins_m.dtype) for level in LEVELS_M]
+                self.register_buffer(
+                    "_proj_weight",
+                    torch.stack(rows, dim=0).unsqueeze(-1).unsqueeze(-1).contiguous(),
+                    persistent=False,
+                )
 
             def forward(self, x):
                 """(B, 1 + len(LEVELS_M), H, W): mean height, then P(height >= level).
@@ -206,6 +217,7 @@ class _HeightNet:
                 Meta's DPTHead.forward (classify=True) up to its bin spread, kept
                 instead of collapsed to the mean; heights x10 as in their SSLModule.
                 """
+                F = torch.nn.functional
                 head = self.decode_head
                 feats = head.reassemble_blocks(list(self.backbone(x)))
                 feats = [head.convs[i](f) for i, f in enumerate(feats)]
@@ -213,13 +225,10 @@ class _HeightNet:
                 for i in range(1, len(head.fusion_blocks)):
                     out = head.fusion_blocks[i](out, feats[-(i + 1)])
                 out = head.project(out)
-                logit = torch.relu(head.conv_depth(out)) + 0.1
-                prob = logit / logit.sum(dim=1, keepdim=True)
-                bins_m = 10 * torch.linspace(head.min_depth, head.max_depth, head.n_bins,
-                                             device=prob.device, dtype=prob.dtype)
-                mean = torch.einsum("ikmn,k->imn", prob, bins_m)
-                exceed = [prob[:, bins_m >= level].sum(dim=1) for level in LEVELS_M]
-                return torch.stack([mean] + exceed, dim=1)
+                logit = F.relu(head.conv_depth(out), inplace=True)
+                logit.add_(0.1)
+                logit.div_(logit.sum(dim=1, keepdim=True))
+                return F.conv2d(logit, self._proj_weight.to(dtype=logit.dtype))
 
         self.module = Net().eval()
         if _sdpa_enabled():
@@ -256,8 +265,11 @@ class CanopyModel:
         self.device = device
         self.net = net
         self.rnet = rnet
-        self.mean = torch.tensor(MEAN, device=device).view(1, 3, 1, 1)
-        self.std = torch.tensor(STD, device=device).view(1, 3, 1, 1)
+        self.mean = torch.tensor(MEAN, device=device, dtype=torch.float32).view(1, 3, 1, 1)
+        self.std = torch.tensor(STD, device=device, dtype=torch.float32).view(1, 3, 1, 1)
+        self._q_levels = torch.tensor((0.05, 0.95), device=device, dtype=torch.float32)
+        ramp = torch.hann_window(PATCH, periodic=False, device=device, dtype=torch.float32)
+        self._win = torch.outer(ramp, ramp) + 1e-3
 
     @classmethod
     def load(cls, model_dir, log=_log_default):
@@ -272,16 +284,44 @@ class CanopyModel:
         try:
             height_path, norm_path = ensure_weights(model_dir, log)
             t0 = time.time()
+            try:
+                torch.backends.cudnn.benchmark = True
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+            except Exception:
+                pass
             net = _HeightNet(torch).module
             missing, unexpected = net.load_state_dict(_load_height_state(height_path, torch),
                                                       strict=False)
             if missing:
                 raise RuntimeError(f"{len(missing)} weights missing from {HEIGHT_CKPT}")
+            # Drop unused trailing blocks after the highest out_index (29): bit-exact
+            # and avoids loading & running 2 full ViT-H blocks on every batch.
+            max_idx = max(net.backbone.out_indices)
+            if len(net.backbone.blocks) > max_idx + 1:
+                net.backbone.blocks = net.backbone.blocks[:max_idx + 1]
+            # Cache the interpolated positional encoding per (w, h, dtype, device).
+            orig_interp = net.backbone.interpolate_pos_encoding
+            _pos_cache = {}
+
+            def _cached_interp(x, w, h):
+                key = (w, h, x.dtype, x.device)
+                cached = _pos_cache.get(key)
+                if cached is None:
+                    cached = orig_interp(x, w, h).detach()
+                    _pos_cache[key] = cached
+                return cached
+
+            net.backbone.interpolate_pos_encoding = _cached_interp
             import O4_Canopy_Net as NET
             rnet = NET.RNet(n_classes=6).eval()
             rnet.load_state_dict(_load_norm_state(norm_path, torch))
             device = torch.device("cuda")
-            model = cls(torch, device, net.to(device), rnet.to(device))
+            # Keep weights natively in bfloat16 on CUDA (autocast would cast them
+            # to bf16 every batch anyway; native bf16 halves VRAM and memory traffic).
+            net = net.to(device=device, dtype=torch.bfloat16)
+            rnet = rnet.to(device=device)
+            model = cls(torch, device, net, rnet)
             log(f"  [Canopy] height model ready in {time.time() - t0:.0f}s")
             return model
         except Exception as exc:
@@ -294,7 +334,7 @@ class CanopyModel:
         Channel 0 is the mean height in metres; channel 1 + i is the probability
         that the canopy is at least LEVELS_M[i] tall.
         """
-        return GPUB.call("canopy", self._maps, img_rgb, zl, need_mb=NEED_MB)
+        return GPUB.call("canopy", self._maps, img_rgb, zl)
 
     def _maps(self, img_rgb, zl):
         import cv2
@@ -305,38 +345,46 @@ class CanopyModel:
         factor = 2 ** max(0, int(zl) - INFER_ZL)
         sh, sw = max(PATCH, h // factor), max(PATCH, w // factor)
         small = cv2.resize(img_rgb, (sw, sh), interpolation=cv2.INTER_AREA)
-        x = torch.from_numpy(np.ascontiguousarray(small)).permute(2, 0, 1).float() / 255.0
+        use_cuda = getattr(self.device, "type", str(self.device)) == "cuda"
+        # Upload once as uint8 (1/4 bytes vs float32) and keep reflect-padding,
+        # patch slicing, and Hann blending on-device to eliminate per-batch syncs.
+        x = torch.from_numpy(np.ascontiguousarray(small)).to(self.device)
+        x = x.permute(2, 0, 1).float().div_(255.0)
         # Reflect-pad so the texture edge sits inside a patch, not on its rim.
         pad = min(PATCH // 2, sh - 1, sw - 1)
         x = F.pad(x[None], (pad, pad, pad, pad), mode="reflect")[0]
         H, W = x.shape[1:]
-        acc = torch.zeros((1 + len(LEVELS_M), H, W))
-        wt = torch.zeros((H, W))
-        ramp = torch.hann_window(PATCH, periodic=False)
-        win = torch.outer(ramp, ramp) + 1e-3
+        acc = torch.zeros((1 + len(LEVELS_M), H, W), dtype=torch.float32, device=self.device)
+        wt = torch.zeros((H, W), dtype=torch.float32, device=self.device)
+        win = self._win
         rows = sorted(set(range(0, H - PATCH + 1, STRIDE)) | {H - PATCH})
         cols = sorted(set(range(0, W - PATCH + 1, STRIDE)) | {W - PATCH})
         coords = [(r, c) for r in rows for c in cols]
-        with torch.no_grad():
+        with torch.inference_mode():
             for i in range(0, len(coords), BATCH):
                 cs = coords[i:i + BATCH]
-                batch = torch.stack([x[:, r:r + PATCH, c:c + PATCH] for r, c in cs]).to(self.device)
+                batch = torch.stack([x[:, r:r + PATCH, c:c + PATCH] for r, c in cs])
                 # Aerial -> satellite colours: predicted 5/95 % quantiles per patch.
                 q = self.rnet(batch)
                 flat = batch.flatten(2)
-                p5 = torch.quantile(flat, 0.05, dim=2)
-                p95 = torch.quantile(flat, 0.95, dim=2)
+                quants = torch.quantile(flat, self._q_levels, dim=2)
+                p5, p95 = quants[0], quants[1]
                 gain = (q[:, 3:] - q[:, :3]) / (p95 - p5).clamp(min=1e-3)
                 batch = (batch - p5[..., None, None]) * gain[..., None, None] + q[:, :3, None, None]
                 batch = (batch - self.mean) / self.std
                 # bf16: fp16 overflows inside the ViT-huge and returns NaN.
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    pred = self.net(batch).float().cpu()
+                if use_cuda:
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        pred = self.net(batch).float()
+                else:
+                    pred = self.net(batch).float()
+                pred.mul_(win)
                 for (r, c), p in zip(cs, pred):
-                    acc[:, r:r + PATCH, c:c + PATCH] += p * win
-                    wt[r:r + PATCH, c:c + PATCH] += win
-        out = (acc / wt)[:, pad:pad + sh, pad:pad + sw].numpy()
-        return out.astype(np.float16)
+                    acc[:, r:r + PATCH, c:c + PATCH].add_(p)
+                    wt[r:r + PATCH, c:c + PATCH].add_(win)
+        acc.div_(wt.unsqueeze(0))
+        out = acc[:, pad:pad + sh, pad:pad + sw].to(torch.float16).cpu().numpy()
+        return out
 
 
 def tree_mask(maps, shape, min_height_m, min_confidence=None):

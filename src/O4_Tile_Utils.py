@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import os
 import time
@@ -784,42 +785,48 @@ def _build_tile_overlays_tagged(tile, do_bld, do_veg, link, do_grass=False):
     lat, lon = tile.lat, tile.lon
     name = FNAMES.short_latlon(lat, lon)
     errors = {}
-    if do_bld or do_veg:
-        try:
-            if do_bld:
-                UI.lvprint(0, f"\nBuilding overlay for {name} :\n--------\n")
-                PIPELINE.apply_tile_settings(tile, CFGVARS.list_bld_pipeline_vars)
-            if do_veg:
-                UI.lvprint(0, f"\nVegetation overlay for {name} :\n--------\n")
-                PIPELINE.apply_tile_settings(tile, CFGVARS.list_veg_pipeline_vars)
-            errors = PIPELINE.process_overlays_tile(
-                lat, lon, tile.build_dir, do_bld=do_bld, do_veg=do_veg,
-            )
-        except Exception as exc:
-            UI.lvprint(0, f"[Overlay] Overlays failed for {name}: {exc}")
-            return
-    if UI.red_flag:
-        return
-    if "bld" in errors:
-        done = errors["bld"] is None
-        if not done:
-            UI.lvprint(0, f"[Overlay] Building overlay failed for {name}: {errors['bld']}")
-        if done:
-            BSTATE.mark_done(lat, lon, "bld_overlay")
-    if "veg" in errors:
-        done = errors["veg"] is None
-        if not done:
-            UI.lvprint(0, f"[Overlay] Vegetation overlay failed for {name}: {errors['veg']}")
-        if done:
-            BSTATE.mark_done(lat, lon, "veg_overlay")
-    # Grass after the overlays: it reuses the vegetation overlay's cached
-    # class maps when they are kept.
-    if do_grass:
-        done = _build_tile_grass(tile)
-        if done:
-            BSTATE.mark_done(lat, lon, "grass_overlay")
+    defer_ctx = (
+        PIPELINE.defer_tile_cache_cleanup(lat, lon, do_bld=do_bld, do_veg=do_veg)
+        if (do_grass and (do_bld or do_veg))
+        else contextlib.nullcontext()
+    )
+    with defer_ctx:
+        if do_bld or do_veg:
+            try:
+                if do_bld:
+                    UI.lvprint(0, f"\nBuilding overlay for {name} :\n--------\n")
+                    PIPELINE.apply_tile_settings(tile, CFGVARS.list_bld_pipeline_vars)
+                if do_veg:
+                    UI.lvprint(0, f"\nVegetation overlay for {name} :\n--------\n")
+                    PIPELINE.apply_tile_settings(tile, CFGVARS.list_veg_pipeline_vars)
+                errors = PIPELINE.process_overlays_tile(
+                    lat, lon, tile.build_dir, do_bld=do_bld, do_veg=do_veg,
+                )
+            except Exception as exc:
+                UI.lvprint(0, f"[Overlay] Overlays failed for {name}: {exc}")
+                return
         if UI.red_flag:
             return
+        if "bld" in errors:
+            done = errors["bld"] is None
+            if not done:
+                UI.lvprint(0, f"[Overlay] Building overlay failed for {name}: {errors['bld']}")
+            if done:
+                BSTATE.mark_done(lat, lon, "bld_overlay")
+        if "veg" in errors:
+            done = errors["veg"] is None
+            if not done:
+                UI.lvprint(0, f"[Overlay] Vegetation overlay failed for {name}: {errors['veg']}")
+            if done:
+                BSTATE.mark_done(lat, lon, "veg_overlay")
+        # Grass after the overlays: it reuses the vegetation overlay's cached
+        # class maps (and shared DSF/OSM sidecars) before cleanup runs.
+        if do_grass:
+            done = _build_tile_grass(tile)
+            if done:
+                BSTATE.mark_done(lat, lon, "grass_overlay")
+            if UI.red_flag:
+                return
     if link:
         # build_tile() links the tile itself; catch the runs which only
         # refreshed overlays over an already built tile.

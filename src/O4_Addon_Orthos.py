@@ -258,14 +258,26 @@ def paint(img, bbox, patches, reader=None):
             s = uv[list(tri)].astype(np.float32)
             if abs(float((d[1, 0] - d[0, 0]) * (d[2, 1] - d[0, 1]) - (d[1, 1] - d[0, 1]) * (d[2, 0] - d[0, 0]))) < 1e-6:
                 continue
-            m = cv2.getAffineTransform(d, s)              # target pixel -> photo pixel
-            warped = cv2.warpAffine(src, m, (bw, bh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+            # Crop warpAffine to this triangle's tight bbox instead of the entire
+            # polygon bbox (10-50x fewer warped pixels on multi-triangle orthos).
+            tx0 = max(0, int(math.floor(float(d[:, 0].min()))))
+            ty0 = max(0, int(math.floor(float(d[:, 1].min()))))
+            tx1 = min(bw, int(math.ceil(float(d[:, 0].max()))) + 1)
+            ty1 = min(bh, int(math.ceil(float(d[:, 1].max()))) + 1)
+            if tx1 <= tx0 or ty1 <= ty0:
+                continue
+            d_loc = d - np.array([tx0, ty0], dtype=np.float32)
+            m = cv2.getAffineTransform(d_loc, s)          # local target pixel -> photo pixel
+            warped = cv2.warpAffine(src, m, (tx1 - tx0, ty1 - ty0),
+                                    flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                                     borderMode=cv2.BORDER_REPLICATE)
-            tm = np.zeros((bh, bw), np.uint8)
-            cv2.fillConvexPoly(tm, np.round(d).astype(np.int32), 1)
-            tm &= ~tri_mask & 1
-            rgba[tm.astype(bool)] = warped[tm.astype(bool)]
-            tri_mask |= tm
+            tm = np.zeros((ty1 - ty0, tx1 - tx0), np.uint8)
+            cv2.fillConvexPoly(tm, np.round(d_loc).astype(np.int32), 1)
+            sub_mask = tri_mask[ty0:ty1, tx0:tx1]
+            tm &= ~sub_mask & 1
+            sel_tri = tm.astype(bool)
+            rgba[ty0:ty1, tx0:tx1][sel_tri] = warped[sel_tri]
+            sub_mask |= tm
         sel = tri_mask.astype(bool) & ~hole_mask.astype(bool)
         if not sel.any():
             continue

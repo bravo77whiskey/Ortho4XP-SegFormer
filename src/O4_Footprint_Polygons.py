@@ -647,7 +647,19 @@ def split_shared_walls(rgb, mask, m_per_px, depth=0):
     out = []
     for part in (mask & ~back, mask & back):
         if np.count_nonzero(part):
-            out.extend(split_shared_walls(rgb, part, m_per_px, depth + 1))
+            ys, xs = np.nonzero(part)
+            y0, y1 = int(ys.min()), int(ys.max()) + 1
+            x0, x1 = int(xs.min()), int(xs.max()) + 1
+            sub_parts = split_shared_walls(
+                rgb[y0:y1, x0:x1], part[y0:y1, x0:x1], m_per_px, depth + 1
+            )
+            for sp in sub_parts:
+                if sp.shape == mask.shape:
+                    out.append(sp)
+                else:
+                    full = np.zeros(mask.shape, dtype=bool)
+                    full[y0:y1, x0:x1] = sp
+                    out.append(full)
     return out
 
 
@@ -748,18 +760,24 @@ def looks_like_ground(rgb, piece, building, m_per_px):
     if np.count_nonzero(inner) < 10 or np.count_nonzero(ring) < 10:
         return False, None
     rgb = np.ascontiguousarray(rgb)
-    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    lab[..., 0] *= 100.0 / 255.0
-    lab[..., 1:] -= 128.0
     edges = cv2.Canny(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), 60, 140) > 0
     edge = float(edges[inner].mean())
-    mean = lab[piece].mean(axis=0)
+    # Convert only the masked pixels (piece + ring) to Lab rather than the entire
+    # bounding box; Lab is pixel-wise independent so results are bit-identical.
+    def _mean_lab(mask_sel):
+        px = rgb[mask_sel]
+        lab_px = cv2.cvtColor(px.reshape(-1, 1, 3), cv2.COLOR_RGB2LAB).reshape(-1, 3).astype(np.float32)
+        lab_px[:, 0] *= 100.0 / 255.0
+        lab_px[:, 1:] -= 128.0
+        return lab_px.mean(axis=0)
+
+    mean = _mean_lab(piece)
     if (edge < GROUND_MAX_EDGE and
             GROUND_SOIL_L[0] <= mean[0] <= GROUND_SOIL_L[1] and
             GROUND_SOIL_A[0] <= mean[1] <= GROUND_SOIL_A[1] and
             GROUND_SOIL_B[0] <= mean[2] <= GROUND_SOIL_B[1]):
         return True, "soil"
-    de = float(np.linalg.norm(mean - lab[ring].mean(axis=0)))
+    de = float(np.linalg.norm(mean - _mean_lab(ring)))
     if de < GROUND_MAX_DE and edge < GROUND_DE_MAX_EDGE:
         return True, "no_contrast"
     return False, None

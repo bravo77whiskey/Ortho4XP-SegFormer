@@ -185,6 +185,10 @@ def find_simheaven_package_region_for_tile(custom_scenery_dir, lat, lon):
     return None, None
 
 
+_TILE_DSF_RE = re.compile(r"^([+-]\d{2})([+-]\d{3})\.dsf$", re.IGNORECASE)
+_BLOCK_DIR_RE = re.compile(r"^[+-]\d0[+-]\d{2}0$")
+
+
 def find_active_custom_scenery_dsfs(custom_scenery_dir, tile_dsf_name, skip_dsf_path=None):
     """Return active scenery DSFs with a matching tile basename."""
     custom_scenery_dir = resolve_custom_scenery_dir(custom_scenery_dir)
@@ -197,24 +201,70 @@ def find_active_custom_scenery_dsfs(custom_scenery_dir, tile_dsf_name, skip_dsf_
     tile_dsf_name_lower = tile_dsf_name.lower()
     skip_real = os.path.realpath(skip_dsf_path) if skip_dsf_path else None
 
+    expected_block = None
+    m_tile = _TILE_DSF_RE.match(tile_dsf_name)
+    if m_tile:
+        lat_g = int(int(m_tile.group(1)) // 10) * 10
+        lon_g = int(int(m_tile.group(2)) // 10) * 10
+        expected_block = (
+            f"{'+' if lat_g >= 0 else '-'}{abs(lat_g):02d}"
+            f"{'+' if lon_g >= 0 else '-'}{abs(lon_g):03d}"
+        )
+
     matches = []
     seen_paths = set()
+
+    def _add_dsf(folder_name, dsf_path, package_dir):
+        resolved_path = os.path.realpath(dsf_path)
+        if skip_real and resolved_path == skip_real:
+            return
+        if resolved_path in seen_paths:
+            return
+        seen_paths.add(resolved_path)
+        matches.append((folder_name, dsf_path, package_dir))
+
     for folder_name, package_dir in active_scenery_pack_dirs(custom_scenery_dir):
         earth_nav_data = os.path.join(package_dir, "Earth nav data")
         if not os.path.isdir(earth_nav_data):
             continue
+        if expected_block is not None:
+            block_dir = os.path.join(earth_nav_data, expected_block)
+            direct = os.path.join(block_dir, tile_dsf_name)
+            if os.path.isfile(direct):
+                _add_dsf(folder_name, direct, package_dir)
+                continue
+            if os.path.isdir(block_dir):
+                try:
+                    match_name = next(
+                        (n for n in os.listdir(block_dir) if n.lower() == tile_dsf_name_lower),
+                        None,
+                    )
+                except OSError:
+                    match_name = None
+                if match_name is not None:
+                    _add_dsf(folder_name, os.path.join(block_dir, match_name), package_dir)
+                    continue
+            # Standard X-Plane packs only have 10-degree block subfolders under
+            # Earth nav data; avoid walking hundreds of unrelated block folders
+            # unless a non-standard directory or root DSF exists.
+            try:
+                entries = list(os.scandir(earth_nav_data))
+            except OSError:
+                continue
+            need_walk = False
+            for entry in entries:
+                if not _entry_is_dir(entry):
+                    if entry.name.lower() == tile_dsf_name_lower:
+                        _add_dsf(folder_name, entry.path, package_dir)
+                elif not _BLOCK_DIR_RE.match(entry.name):
+                    need_walk = True
+            if not need_walk:
+                continue
         for root, _, files in os.walk(earth_nav_data):
             match_name = next((name for name in files if name.lower() == tile_dsf_name_lower), None)
             if match_name is None:
                 continue
-            dsf_path = os.path.join(root, match_name)
-            resolved_path = os.path.realpath(dsf_path)
-            if skip_real and resolved_path == skip_real:
-                continue
-            if resolved_path in seen_paths:
-                continue
-            seen_paths.add(resolved_path)
-            matches.append((folder_name, dsf_path, package_dir))
+            _add_dsf(folder_name, os.path.join(root, match_name), package_dir)
     return matches
 
 
@@ -494,6 +544,10 @@ def read_dsf_definitions(dsf_path, dsftool_path=None):
         return None
 
 
+_DSF_DEFS_MEMO = {}
+_DSF_DEFS_LOCK = threading.Lock()
+
+
 def dsf_may_hold_buildings(dsf_path, dsftool_path=None):
     """False only when a DSF provably defines no objects and no facades.
 
@@ -501,9 +555,22 @@ def dsf_may_hold_buildings(dsf_path, dsftool_path=None):
     disassembly - hundreds of MB of text for an ortho mesh - can be skipped
     by anything that only reads buildings out of it.
     """
+    cache_key = None
+    try:
+        st = os.stat(dsf_path)
+        cache_key = (os.path.realpath(dsf_path), st.st_mtime_ns, st.st_size, bool(dsftool_path))
+        with _DSF_DEFS_LOCK:
+            if cache_key in _DSF_DEFS_MEMO:
+                return _DSF_DEFS_MEMO[cache_key]
+    except OSError:
+        pass
     tables = read_dsf_definitions(dsf_path, dsftool_path)
-    if tables is None:
-        return True
-    return bool(tables["object"]) or any(
-        path.replace("\\", "/").lower().endswith(".fac") for path in tables["polygon"]
+    result = True if tables is None else (
+        bool(tables["object"]) or any(
+            path.replace("\\", "/").lower().endswith(".fac") for path in tables["polygon"]
+        )
     )
+    if cache_key is not None:
+        with _DSF_DEFS_LOCK:
+            _DSF_DEFS_MEMO[cache_key] = result
+    return result

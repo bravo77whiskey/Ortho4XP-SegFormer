@@ -127,8 +127,136 @@ def parse_apt_dat(path):
         yield icao, pavement, boundaries
 
 
-def parse_airports(path):
-    """Yield (icao, pavement, boundaries, runways) for every airport in one apt.dat."""
+_APT_INDEX_VERSION = 1
+_APT_INDEX_MIN_BYTES = 1 << 20  # build offset+bbox index for files >= 1 MB (Global apt.dat is ~380 MB)
+
+
+def _scan_apt_bbox_index(path):
+    """Fast single-pass byte-offset + lat/lon bbox index for a large apt.dat.
+
+    Avoids Bezier tessellation and full float parsing for out-of-tile airports:
+    each tile later seeks directly to its nearby airports in milliseconds.
+    """
+    entries = []
+    icao = None
+    start_off = 0
+    min_lat = 91.0
+    max_lat = -91.0
+    min_lon = 181.0
+    max_lon = -181.0
+    in_geom = False
+    pos = 0
+    with open(path, "rb") as f:
+        for raw in f:
+            line_len = len(raw)
+            s = raw.lstrip()
+            if not s:
+                pos += line_len
+                continue
+            sp = s.find(b" ")
+            tb = s.find(b"\t")
+            if sp < 0 or (0 <= tb < sp):
+                sp = tb
+            code = s if sp < 0 else s[:sp]
+            if code in (b"1", b"16", b"17", b"99"):
+                if icao is not None and min_lat <= max_lat:
+                    entries.append((icao, start_off, pos - start_off,
+                                    min_lat, max_lat, min_lon, max_lon))
+                if code == b"99":
+                    icao = None
+                else:
+                    parts = s.split(None, 5)
+                    icao = parts[4].decode("utf-8", errors="replace") if len(parts) > 4 else None
+                start_off = pos
+                min_lat, max_lat = 91.0, -91.0
+                min_lon, max_lon = 181.0, -181.0
+                in_geom = False
+            elif icao is not None:
+                if code in (b"111", b"112", b"113", b"114", b"115", b"116"):
+                    if in_geom:
+                        parts = s.split(None, 3)
+                        if len(parts) >= 3:
+                            try:
+                                la = float(parts[1])
+                                lo = float(parts[2])
+                                if la < min_lat: min_lat = la
+                                if la > max_lat: max_lat = la
+                                if lo < min_lon: min_lon = lo
+                                if lo > max_lon: max_lon = lo
+                            except ValueError:
+                                pass
+                else:
+                    in_geom = False
+                    if code == b"110":
+                        in_geom = True
+                    elif code == b"100":
+                        parts = s.split()
+                        if len(parts) >= 20:
+                            try:
+                                for li, loi in ((9, 10), (18, 19)):
+                                    la = float(parts[li])
+                                    lo = float(parts[loi])
+                                    if la < min_lat: min_lat = la
+                                    if la > max_lat: max_lat = la
+                                    if lo < min_lon: min_lon = lo
+                                    if lo > max_lon: max_lon = lo
+                            except ValueError:
+                                pass
+                    elif code == b"102":
+                        parts = s.split(None, 4)
+                        if len(parts) >= 4:
+                            try:
+                                la = float(parts[2])
+                                lo = float(parts[3])
+                                if la < min_lat: min_lat = la
+                                if la > max_lat: max_lat = la
+                                if lo < min_lon: min_lon = lo
+                                if lo > max_lon: max_lon = lo
+                            except ValueError:
+                                pass
+            pos += line_len
+    if icao is not None and min_lat <= max_lat:
+        entries.append((icao, start_off, pos - start_off,
+                        min_lat, max_lat, min_lon, max_lon))
+    return entries
+
+
+def _load_or_build_apt_index(path, cache_dir=None):
+    """Return cached bbox index for ``path`` when >= 1 MB, else None."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if st.st_size < _APT_INDEX_MIN_BYTES:
+        return None
+    stamp = (_APT_INDEX_VERSION, os.path.realpath(path), st.st_size, st.st_mtime_ns)
+    idx_path = None
+    if cache_dir:
+        import hashlib
+        h = hashlib.sha1(os.path.realpath(path).encode("utf-8")).hexdigest()[:12]
+        idx_path = os.path.join(cache_dir, f"apt_index_{h}.pkl")
+        try:
+            with open(idx_path, "rb") as f:
+                cached = pickle.load(f)
+            if cached.get("stamp") == stamp:
+                return cached["entries"]
+        except (OSError, pickle.UnpicklingError, EOFError, KeyError, TypeError):
+            pass
+    entries = _scan_apt_bbox_index(path)
+    if idx_path:
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            tmp = f"{idx_path}.{os.getpid()}.tmp"
+            with open(tmp, "wb") as f:
+                pickle.dump({"stamp": stamp, "entries": entries}, f, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, idx_path)
+        except OSError:
+            pass
+    return entries
+
+
+def _parse_airport_lines(lines):
+    """Yield (icao, pavement, boundaries, runways) from an iterable of text lines."""
     icao, pavement, boundaries, runways = None, [], [], []
     loops, nodes, in_pavement, in_boundary = [], [], False, False
 
@@ -140,58 +268,80 @@ def parse_airports(path):
             boundaries.append((loops[0], loops[1:]))
         loops, nodes, in_pavement, in_boundary = [], [], False, False
 
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            parts = line.split()
-            if not parts:
-                continue
-            code = parts[0]
-            if code in ("1", "16", "17", "99"):
-                close_loops()
-                if icao is not None:
-                    yield icao, pavement, boundaries, runways
-                icao = parts[4] if len(parts) > 4 and code != "99" else None
-                pavement, boundaries, runways = [], [], []
-                continue
-            if icao is None:
-                continue
-            if code in ("111", "112", "113", "114", "115", "116"):
-                if not (in_pavement or in_boundary):
-                    continue
-                lat, lon = float(parts[1]), float(parts[2])
-                if code in ("112", "114", "116"):
-                    nodes.append((lon, lat, float(parts[4]), float(parts[3])))
-                else:
-                    nodes.append((lon, lat, None, None))
-                if code in ("113", "114", "115", "116"):
-                    if len(nodes) >= 3:
-                        loops.append(_bezier_ring(nodes))
-                    nodes = []
-                continue
+    for line in lines:
+        parts = line.split()
+        if not parts:
+            continue
+        code = parts[0]
+        if code in ("1", "16", "17", "99"):
             close_loops()
-            try:
-                if code == "110":
-                    in_pavement = True
-                elif code == "130":
-                    in_boundary = True
-                elif code == "100":
-                    width = float(parts[1]) + 2 * shoulder_width_m(float(parts[3]))
-                    lat1, lon1, blast1 = float(parts[9]), float(parts[10]), float(parts[12])
-                    lat2, lon2, blast2 = float(parts[18]), float(parts[19]), float(parts[21])
-                    r = _runway_rect(width, lat1, lon1, blast1, lat2, lon2, blast2)
-                    if r:
-                        pavement.append((r, []))
-                        runways.append(Runway(float(parts[1]), lat1, lon1, float(parts[11]),
-                                              int(float(parts[13])), lat2, lon2, float(parts[20]),
-                                              int(float(parts[22]))))
-                elif code == "102":
-                    pavement.append((_helipad_rect(float(parts[2]), float(parts[3]), float(parts[4]),
-                                                   float(parts[5]), float(parts[6])), []))
-            except (IndexError, ValueError):
-                pass
+            if icao is not None:
+                yield icao, pavement, boundaries, runways
+            icao = parts[4] if len(parts) > 4 and code != "99" else None
+            pavement, boundaries, runways = [], [], []
+            continue
+        if icao is None:
+            continue
+        if code in ("111", "112", "113", "114", "115", "116"):
+            if not (in_pavement or in_boundary):
+                continue
+            lat, lon = float(parts[1]), float(parts[2])
+            if code in ("112", "114", "116"):
+                nodes.append((lon, lat, float(parts[4]), float(parts[3])))
+            else:
+                nodes.append((lon, lat, None, None))
+            if code in ("113", "114", "115", "116"):
+                if len(nodes) >= 3:
+                    loops.append(_bezier_ring(nodes))
+                nodes = []
+            continue
+        close_loops()
+        try:
+            if code == "110":
+                in_pavement = True
+            elif code == "130":
+                in_boundary = True
+            elif code == "100":
+                width = float(parts[1]) + 2 * shoulder_width_m(float(parts[3]))
+                lat1, lon1, blast1 = float(parts[9]), float(parts[10]), float(parts[12])
+                lat2, lon2, blast2 = float(parts[18]), float(parts[19]), float(parts[21])
+                r = _runway_rect(width, lat1, lon1, blast1, lat2, lon2, blast2)
+                if r:
+                    pavement.append((r, []))
+                    runways.append(Runway(float(parts[1]), lat1, lon1, float(parts[11]),
+                                          int(float(parts[13])), lat2, lon2, float(parts[20]),
+                                          int(float(parts[22]))))
+            elif code == "102":
+                pavement.append((_helipad_rect(float(parts[2]), float(parts[3]), float(parts[4]),
+                                               float(parts[5]), float(parts[6])), []))
+        except (IndexError, ValueError):
+            pass
     close_loops()
     if icao is not None:
         yield icao, pavement, boundaries, runways
+
+
+def parse_airports(path, near_bbox=None, index_cache_dir=None):
+    """Yield (icao, pavement, boundaries, runways) for airports in one apt.dat.
+
+    When ``near_bbox=(lat_s, lat_n, lon_w, lon_e)`` is given on a large file
+    (e.g. Global Airports' 380 MB apt.dat), a byte-offset bbox index skips
+    unrelated airports without parsing or Bezier-sampling them.
+    """
+    if near_bbox is not None:
+        entries = _load_or_build_apt_index(path, index_cache_dir)
+        if entries is not None:
+            bs, bn, bw, be = near_bbox
+            with open(path, "rb") as f:
+                for _icao, off, length, emin_la, emax_la, emin_lo, emax_lo in entries:
+                    if emax_la < bs or emin_la > bn or emax_lo < bw or emin_lo > be:
+                        continue
+                    f.seek(off)
+                    chunk = f.read(length).decode("utf-8", errors="replace")
+                    yield from _parse_airport_lines(chunk.splitlines())
+            return
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        yield from _parse_airport_lines(f)
 
 
 def _apt_sources(xplane_dir):
@@ -276,15 +426,20 @@ def _near(rings, lat0, lon0, radius_m):
                for outer, _ in rings for lon, lat in outer)
 
 
-def airports_near(xplane_dir, lat0, lon0, radius_m, log=print):
+def airports_near(xplane_dir, lat0, lon0, radius_m, log=print, index_cache_dir=None):
     """Every airport with pavement within radius_m of the point, using the
     highest-priority definition of each.  Returns a list of Airport."""
+    d_lat = radius_m / EARTH_M_PER_DEG_LAT + 0.1
+    d_lon = radius_m / max(1.0, _m_per_deg_lon(lat0)) + 0.1
+    near_bbox = (lat0 - d_lat, lat0 + d_lat, lon0 - d_lon, lon0 + d_lon)
     seen, out = set(), []
     for name, apt in _apt_sources(xplane_dir):
         try:
             if not os.path.isfile(apt):
                 continue
-            for icao, pavement, bounds, runways in parse_airports(apt):
+            for icao, pavement, bounds, runways in parse_airports(
+                apt, near_bbox=near_bbox, index_cache_dir=index_cache_dir
+            ):
                 if icao in seen or not pavement or not _near(pavement, lat0, lon0, radius_m):
                     continue
                 seen.add(icao)
@@ -324,7 +479,8 @@ def airports_for_tile(xplane_dir, tile_lat, tile_lon, cache_dir=None, log=print)
         except (OSError, pickle.UnpicklingError, EOFError, KeyError, TypeError):
             pass
     # 80 km from the tile centre reaches every corner of a one-degree tile.
-    found = airports_near(xplane_dir, tile_lat + 0.5, tile_lon + 0.5, 80000.0, log=log)
+    found = airports_near(xplane_dir, tile_lat + 0.5, tile_lon + 0.5, 80000.0,
+                          log=log, index_cache_dir=cache_dir)
     margin = 0.05
     airports = [a for a in found if tile_lat - margin <= a.lat <= tile_lat + 1 + margin
                 and tile_lon - margin <= a.lon <= tile_lon + 1 + margin]

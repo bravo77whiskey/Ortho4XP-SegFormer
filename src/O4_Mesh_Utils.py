@@ -232,7 +232,7 @@ def build_curv_tol_weight_map(tile, weight_array):
 
 
 ################################################################################
-def post_process_nodes_altitudes(tile):
+def post_process_nodes_altitudes(tile, write_node_file=True):
     dico_attributes = VECT.Vector_Map.dico_attributes
     f_node = open(FNAMES.output_node_file(tile), "r")
     init_line_f_node = f_node.readline()
@@ -310,20 +310,21 @@ def post_process_nodes_altitudes(tile):
         vertices[6 * v1 + 4] = 0
         vertices[6 * v2 + 4] = 0
         vertices[6 * v3 + 4] = 0
-    UI.vprint(1, "-> Writing output nodes file.")
-    f_node = open(FNAMES.output_node_file(tile), "w")
-    f_node.write(init_line_f_node)
-    for i in range(0, nbr_pt):
-        f_node.write(
-            str(i + 1)
-            + " "
-            + " ".join(
-                ("{:.15f}".format(x) for x in vertices[6 * i : 6 * i + 6])
+    if write_node_file:
+        UI.vprint(1, "-> Writing output nodes file.")
+        f_node = open(FNAMES.output_node_file(tile), "w")
+        f_node.write(init_line_f_node)
+        for i in range(0, nbr_pt):
+            f_node.write(
+                str(i + 1)
+                + " "
+                + " ".join(
+                    ("{:.15f}".format(x) for x in vertices[6 * i : 6 * i + 6])
+                )
+                + "\n"
             )
-            + "\n"
-        )
-    f_node.write(end_line_f_node)
-    f_node.close()
+        f_node.write(end_line_f_node)
+        f_node.close()
     return vertices
 
 
@@ -770,7 +771,7 @@ def build_mesh(tile):
         UI.exit_message_and_bottom_line()
         return 0
 
-    vertices = post_process_nodes_altitudes(tile)
+    vertices = post_process_nodes_altitudes(tile, write_node_file=not UI.cleaning_level)
 
     if UI.stop_requested():
         UI.exit_message_and_bottom_line()

@@ -175,9 +175,18 @@ def _crop_rows(lum, mpp):
     wgt = cv2.pow(gx * gx + gy * gy + np.float32(1e-12), -0.375)
     gx *= wgt
     gy *= wgt
+    # Pack (gx*gx, gy*gy, gx*gy) once so both scales blur all 3 channels in one SIMD pass.
+    st_3ch = np.empty(small.shape + (3,), dtype=np.float32)
+    np.multiply(gx, gx, out=st_3ch[..., 0])
+    np.multiply(gy, gy, out=st_3ch[..., 1])
+    np.multiply(gx, gy, out=st_3ch[..., 2])
     rows = np.zeros(small.shape, bool)
     for metres in ROW_SCALES_M:
-        xx, yy, xy = (_mean(v, metres, mpp * k) for v in (gx * gx, gy * gy, gx * gy))
+        size = max(3, int(round(metres / (mpp * k))) | 1)
+        blurred = cv2.blur(st_3ch, (size, size), borderType=cv2.BORDER_REFLECT)
+        xx = blurred[..., 0]
+        yy = blurred[..., 1]
+        xy = blurred[..., 2]
         rows |= cv2.sqrt((xx - yy) ** 2 + 4 * xy * xy) > ROW_COHERENCE * (xx + yy + np.float32(1e-7))
     if k > 1:
         rows = cv2.resize(rows.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
@@ -212,8 +221,28 @@ def colour_mask(rgb, mpp, tex=None):
     lu_s = cv2.GaussianBlur(lum, (0, 0), sigma)
     dark_green = (ex_s >= GREEN_REL * _local_ref(ex_s, exg_ref, mpp)) & (lu_s <= LUM_REL * lum_med)
     m = (_mean(dark_green, SHARE_WIN_M, mpp) >= SHARE).astype(np.uint8)
-    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, _disk(CLOSE_M, mpp))
-    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, _disk(OPEN_M, mpp)) > 0
+    close_r = max(1, int(round(CLOSE_M / mpp / 2.0)))
+    open_r = max(1, int(round(OPEN_M / mpp / 2.0)))
+    if m.any():
+        if close_r >= 8:
+            d1 = cv2.distanceTransform((m == 0).astype(np.uint8), cv2.DIST_L2, 5)
+            m = (cv2.distanceTransform((d1 <= float(close_r)).astype(np.uint8), cv2.DIST_L2, 5)
+                 > float(close_r)).astype(np.uint8)
+        else:
+            m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, _disk(CLOSE_M, mpp))
+        if m.any():
+            if open_r >= 8:
+                e1 = (cv2.distanceTransform(m, cv2.DIST_L2, 5) > float(open_r)).astype(np.uint8)
+                m = (
+                    (cv2.distanceTransform((e1 == 0).astype(np.uint8), cv2.DIST_L2, 5) <= float(open_r))
+                    if e1.any() else np.zeros_like(m, dtype=bool)
+                )
+            else:
+                m = cv2.morphologyEx(m, cv2.MORPH_OPEN, _disk(OPEN_M, mpp)) > 0
+        else:
+            m = m > 0
+    else:
+        m = m > 0
     # Dark green ponds and smooth fields can pass the colour test for
     # hectares. Look for variation over several crowns before measuring
     # area, so a smooth interior cannot qualify a narrow rim as a wood.
@@ -542,20 +571,52 @@ def _ground_peaks(means, ys, xs, rad_m, mpp, inner, light, ground, output):
                                        np.full(len(score), rad_m), score)))
 
 
+def _box_means_direct(plane, ys, xs, half):
+    """Exact square-window means without allocating a full-frame float64 integral."""
+    h, w = plane.shape[:2]
+    out = np.empty((len(ys), plane.shape[2]) if plane.ndim == 3 else (len(ys),), dtype=np.float64)
+    for i in range(len(ys)):
+        y = int(ys[i])
+        x = int(xs[i])
+        y0 = 0 if y < half else y - half
+        y1 = h if y + half + 1 > h else y + half + 1
+        x0 = 0 if x < half else x - half
+        x1 = w if x + half + 1 > w else x + half + 1
+        out[i] = plane[y0:y1, x0:x1].mean(axis=(0, 1), dtype=np.float64)
+    return out
+
+
 def lone_crowns(rgb, mpp, tex=None, peaks=None, ground_peaks=None):
     """Discs (uint8 0/1) of single crowns: dark, round, green blobs on lighter ground."""
     tex = tex or _Texture(rgb)
     lum = tex.lum
     if peaks is None:
         peaks = _find_peaks(lum, mpp, cover=False)
-    rgb_means = _BoxMeans(tex.f)
-    lum_means = tex.exg_lum_means()
     out = np.zeros(lum.shape, np.uint8)
-    for rad_m, _s, ys, xs in peaks["lone"]:
-        if ys.size == 0:
-            continue
+    lone_entries = [entry for entry in peaks["lone"] if entry[2].size > 0]
+    if not lone_entries:
+        return out
+    total_peaks = sum(int(entry[2].size) for entry in lone_entries)
+    # Building a 3-channel 4096x4096 float64 integral image costs ~403 MB and
+    # ~200 ms; when there are few peaks or they lie in a sub-box, avoid it.
+    if total_peaks < 512:
+        rgb_means = None
+    else:
+        max_half = max(max(1, int(round(0.6 * (rad_m / mpp)))) for rad_m, _, _, _ in lone_entries)
+        y_min = max(0, min(int(ys.min()) for _, _, ys, _ in lone_entries) - max_half)
+        y_max = min(lum.shape[0], max(int(ys.max()) for _, _, ys, _ in lone_entries) + max_half + 1)
+        x_min = max(0, min(int(xs.min()) for _, _, _, xs in lone_entries) - max_half)
+        x_max = min(lum.shape[1], max(int(xs.max()) for _, _, _, xs in lone_entries) + max_half + 1)
+        rgb_means = (_BoxMeans(tex.f[y_min:y_max, x_min:x_max]), y_min, x_min)
+    lum_means = tex.exg_lum_means()
+    for rad_m, _s, ys, xs in lone_entries:
         rpx = rad_m / mpp
-        inner = rgb_means(ys, xs, max(1, int(round(0.6 * rpx))))[0]
+        half = max(1, int(round(0.6 * rpx)))
+        if rgb_means is None:
+            inner = _box_means_direct(tex.f, ys, xs, half)
+        else:
+            bm, oy, ox = rgb_means
+            inner = bm(ys - oy, xs - ox, half)[0]
         r_in, g_in, b_in = inner[:, 0], inner[:, 1], inner[:, 2]
         l_in = 0.299 * r_in + 0.587 * g_in + 0.114 * b_in
         ground = lum_means(ys, xs, max(2, int(round(LONE_RING * rpx))))[1]

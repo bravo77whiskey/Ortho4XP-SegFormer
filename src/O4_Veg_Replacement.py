@@ -1139,11 +1139,11 @@ def neighbour_tiles_sharing_assets(plan, lat, lon):
         package_dir = source["package_dir"]
         repointed = set()
         try:
-            original = DSF.DsfFile.read(source["resolved"])
+            orig_defs = DSF.DsfFile.read_definitions_fast(source["resolved"])
         except (DSF.DsfError, OSError):
             continue
         for kind, entries in source["changes"].items():
-            paths = original.definitions(kind)
+            paths = orig_defs.get(kind, ())
             for index in entries:
                 position = int(index)
                 if position < len(paths):
@@ -1162,12 +1162,13 @@ def neighbour_tiles_sharing_assets(plan, lat, lon):
                 if not os.path.isfile(neighbour):
                     continue
                 try:
-                    other = DSF.DsfFile.read(neighbour)
+                    other_defs = DSF.DsfFile.read_definitions_fast(neighbour)
                 except (DSF.DsfError, OSError):
                     continue
+                other_sets = {k: set(v) for k, v in other_defs.items()}
                 shared = sorted(
                     reference for kind, reference in repointed
-                    if reference in other.definitions(kind)
+                    if reference in other_sets.get(kind, ())
                 )
                 if shared:
                     findings.append({

@@ -7,6 +7,7 @@ import sys
 
 _CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 import time
+from functools import lru_cache
 from math import ceil, log, pi, tan
 from pathlib import Path
 
@@ -873,6 +874,12 @@ def read_tilematrixsets(file_name):
 
 ################################################################################
 
+@lru_cache(maxsize=32)
+def _load_extent_mask_cached(path, mtime_ns, size):
+    with Image.open(path) as im:
+        return im.convert("L")
+
+
 ################################################################################
 def has_data(
     bbox,
@@ -913,13 +920,13 @@ def has_data(
         if x0 > xmax or x1 < xmin or y0 < ymin or y1 > ymax:
             return negative
         if (not is_mask_layer) or (x1 - x0) == 1:
-            mask_im = Image.open(
-                os.path.join(
-                    FNAMES.Extent_dir,
-                    extents_dict[extent_code]["dir"],
-                    extents_dict[extent_code]["code"] + ".png",
-                )
-            ).convert("L")
+            extent_png = os.path.join(
+                FNAMES.Extent_dir,
+                extents_dict[extent_code]["dir"],
+                extents_dict[extent_code]["code"] + ".png",
+            )
+            st = os.stat(extent_png)
+            mask_im = _load_extent_mask_cached(extent_png, st.st_mtime_ns, st.st_size)
             (sizex, sizey) = mask_im.size
             pxx0 = int((x0 - xmin) / (xmax - xmin) * sizex)
             pxx1 = int((x1 - xmin) / (xmax - xmin) * sizex)
@@ -2259,9 +2266,17 @@ def convert_texture(
                 except:
                     pass
             dxt5 = True
-        file_to_convert = os.path.join(FNAMES.resource_path("tmp"), png_file_name)
-        erase_tmp_png = True
-        big_image.save(file_to_convert)
+        if type == "dds" and "dar" not in sys.platform:
+            file_to_convert = os.path.join(
+                FNAMES.resource_path("tmp"), os.path.splitext(png_file_name)[0] + ".tga"
+            )
+            erase_tmp_png = True
+            tga_im = big_image if big_image.mode in ("RGB", "RGBA") else big_image.convert("RGBA" if dxt5 else "RGB")
+            TMAT.save_tga(numpy.asarray(tga_im), file_to_convert)
+        else:
+            file_to_convert = os.path.join(FNAMES.resource_path("tmp"), png_file_name)
+            erase_tmp_png = True
+            big_image.save(file_to_convert)
         # If one wanted to distribute jpegs instead of dds, uncomment the
         # next line.
         # big_image.convert('RGB').save(os.path.join(tile.build_dir,
@@ -2295,9 +2310,17 @@ def convert_texture(
                 except:
                     pass
             dxt5 = True
-        file_to_convert = os.path.join(FNAMES.resource_path("tmp"), png_file_name)
-        erase_tmp_png = True
-        big_image.save(file_to_convert)
+        if type == "dds" and "dar" not in sys.platform:
+            file_to_convert = os.path.join(
+                FNAMES.resource_path("tmp"), os.path.splitext(png_file_name)[0] + ".tga"
+            )
+            erase_tmp_png = True
+            tga_im = big_image if big_image.mode in ("RGB", "RGBA") else big_image.convert("RGBA" if dxt5 else "RGB")
+            TMAT.save_tga(numpy.asarray(tga_im), file_to_convert)
+        else:
+            file_to_convert = os.path.join(FNAMES.resource_path("tmp"), png_file_name)
+            erase_tmp_png = True
+            big_image.save(file_to_convert)
     # finally if nothing needs to be done prior to the conversion
     else:
         file_to_convert = os.path.join(file_dir, jpeg_file_name)
@@ -2447,12 +2470,12 @@ def convert_texture(
         )
     if erase_tmp_png:
         try:
-            os.remove(os.path.join(FNAMES.resource_path("tmp"), png_file_name))
+            os.remove(file_to_convert)
         except:
             pass
     if erase_tmp_tif:
         try:
-            os.remove(os.path.join(FNAMES.resource_path("tmp"), png_file_name))
+            os.remove(tmp_tif_file_name)
         except:
             pass
     return

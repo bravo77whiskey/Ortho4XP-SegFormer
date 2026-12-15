@@ -438,9 +438,60 @@ def _mask_rings(mask, x0, y0, min_px, eps, img_w, img_h, lat_n, lat_s, lon_w, lo
     return rings
 
 
+_DISK_DIST_THRESHOLD_PX = 12
+
+
+def _dilate_disk(mask_u8, radius_px):
+    """Binary disk dilation: O(HW) via L2 distanceTransform for large radii."""
+    r = int(radius_px)
+    if r <= 0:
+        return mask_u8
+    if not mask_u8.any():
+        return np.zeros_like(mask_u8)
+    if r < _DISK_DIST_THRESHOLD_PX:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        return cv2.dilate(mask_u8, k)
+    dist = cv2.distanceTransform((mask_u8 == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    return (dist <= float(r)).astype(np.uint8)
+
+
+def _erode_disk(mask_u8, radius_px):
+    """Binary disk erosion: O(HW) via L2 distanceTransform for large radii."""
+    r = int(radius_px)
+    if r <= 0:
+        return mask_u8
+    if not mask_u8.any():
+        return np.zeros_like(mask_u8)
+    if r < _DISK_DIST_THRESHOLD_PX:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        return cv2.erode(mask_u8, k)
+    dist = cv2.distanceTransform(mask_u8, cv2.DIST_L2, 5)
+    return (dist > float(r)).astype(np.uint8)
+
+
+def _close_disk(mask_u8, radius_px):
+    r = int(radius_px)
+    if r <= 0 or not mask_u8.any():
+        return mask_u8
+    if r < _DISK_DIST_THRESHOLD_PX:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        return cv2.morphologyEx(mask_u8, cv2.MORPH_CLOSE, k)
+    return _erode_disk(_dilate_disk(mask_u8, r), r)
+
+
+def _open_disk(mask_u8, radius_px):
+    r = int(radius_px)
+    if r <= 0 or not mask_u8.any():
+        return mask_u8
+    if r < _DISK_DIST_THRESHOLD_PX:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        return cv2.morphologyEx(mask_u8, cv2.MORPH_OPEN, k)
+    return _dilate_disk(_erode_disk(mask_u8, r), r)
+
+
 def _edge_band_rings(cnt, hole_cnts, extent, width_m, m_per_px, img_w, img_h,
                      lat_n, lat_s, lon_w, lon_e, inset_m=0.0, core_simplify_px=1.0,
-                     core_min_m2=0.0):
+                     core_min_m2=0.0, extent_dist_m=None, width_max_m=None):
     """The thicket band along the open edges of one forest polygon (outline ``cnt``,
     kept clearings ``hole_cnts``, pixel contours), as HoledRings in (lon, lat).
 
@@ -455,7 +506,7 @@ def _edge_band_rings(cnt, hole_cnts, extent, width_m, m_per_px, img_w, img_h,
     of the polygon is left (a strip narrower than twice the inset).
     """
     x, y, w, h = cv2.boundingRect(cnt)
-    reach = max(float(width_m.max()), inset_m)
+    reach = max(float(width_m.max()) if width_max_m is None else float(width_max_m), inset_m)
     pad = int(math.ceil(reach / max(m_per_px, 1e-6))) + 2
     x0, y0 = max(0, x - pad), max(0, y - pad)
     x1, y1 = min(img_w, x + w + pad), min(img_h, y + h + pad)
@@ -466,11 +517,20 @@ def _edge_band_rings(cnt, hole_cnts, extent, width_m, m_per_px, img_w, img_h,
     if hole_cnts:
         cv2.drawContours(cleared, [hc - offset.astype(hc.dtype) for hc in hole_cnts], -1, 1, -1)
     inside = (poly > 0) & (cleared == 0)
-    open_ground = ~inside & ((cleared > 0) | ~extent[y0:y1, x0:x1])
+    ext_roi = extent[y0:y1, x0:x1]
+    open_ground = ~inside & ((cleared > 0) | ~ext_roi)
     if not open_ground.any():
         return [], None
-    # Distance to the nearest open pixel (the crop's own edge is not open).
-    dist_m = cv2.distanceTransform((~open_ground).astype(np.uint8), cv2.DIST_L2, 5) * m_per_px
+    # Reuse the texture-wide distance transform whenever open_ground matches
+    # ~extent in this ROI (always true when no kept hole overlaps another forest
+    # zone and inside is a subset of extent).
+    if (extent_dist_m is not None
+            and not ((cleared > 0) & ext_roi).any()
+            and not (inside & ~ext_roi).any()):
+        dist_m = extent_dist_m[y0:y1, x0:x1]
+    else:
+        # Distance to the nearest open pixel (the crop's own edge is not open).
+        dist_m = cv2.distanceTransform((~open_ground).astype(np.uint8), cv2.DIST_L2, 5) * m_per_px
     width = width_m[y0:y1, x0:x1]
     if inset_m > 0:
         width = np.maximum(width, inset_m)
@@ -529,7 +589,7 @@ def _forest_stand_params():
 FOREST_MEASURED_MIN_SHARE = 0.1
 
 
-def _forest_height_map(canopy_height, tree_mask, m_per_px, flat_unknown=None):
+def _forest_height_map(canopy_height, tree_mask, m_per_px, flat_unknown=None, tops=None):
     """Smoothed crown-top height over the canopy (metres, mask-sized).
 
     Canopy the network reads as flat counts as low (inside airports that is
@@ -537,8 +597,9 @@ def _forest_height_map(canopy_height, tree_mask, m_per_px, flat_unknown=None):
     ``flat_unknown`` is set: there it is not measured, and the height is NaN
     (unknown) where little measured canopy is around.
     """
-    r = max(1, int(round(CROWN_RADIUS_M / m_per_px)))
-    tops = cv2.dilate(canopy_height, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2))
+    if tops is None:
+        r = max(1, int(round(CROWN_RADIUS_M / m_per_px)))
+        tops = cv2.dilate(canopy_height, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2))
     on = tree_mask > 0
     if flat_unknown is not None:
         on &= ~(flat_unknown & (tops < CANOPY_MIN_TREE_H_M))
@@ -581,7 +642,7 @@ def _forest_stand_height_map(canopy_height, tree_mask, m_per_px, flat_unknown=No
         # would go full height).
         gap = np.isnan(heights) & on
         if gap.any():
-            local = _forest_height_map(canopy_height, tree_mask, m_per_px, flat_unknown)
+            local = _forest_height_map(canopy_height, tree_mask, m_per_px, flat_unknown, tops=tops)
             heights[gap] = local[gap]
     return heights
 
@@ -600,20 +661,21 @@ def _merge_small_zones(zones, m_per_px, min_m2=None):
     """Zones under min_m2 (FOREST_ZONE_MIN_M2) join the nearest bigger zone."""
     min_px = (FOREST_ZONE_MIN_M2 if min_m2 is None else min_m2) / (m_per_px * m_per_px)
     small = np.zeros(zones.shape, bool)
-    for z in np.unique(zones[zones > 0]):
+    counts = np.bincount(zones.ravel())
+    for z in np.nonzero(counts[1:])[0] + 1:
         n, lab, st, _ = cv2.connectedComponentsWithStats((zones == z).astype(np.uint8), connectivity=8)
-        tiny = np.nonzero(st[1:, cv2.CC_STAT_AREA] < min_px)[0] + 1
-        if len(tiny):
-            small |= np.isin(lab, tiny)
+        if n <= 1:
+            continue
+        is_tiny = st[:, cv2.CC_STAT_AREA] < min_px
+        is_tiny[0] = False
+        if is_tiny.any():
+            small |= is_tiny[lab]
     keep = (zones > 0) & ~small
     if small.any() and keep.any():
         # Each small patch pixel takes the zone of the nearest kept canopy pixel.
         _d, near = cv2.distanceTransformWithLabels(
             (~keep).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
-        ys, xs = np.nonzero(keep)
-        lut = np.zeros(int(near.max()) + 1, np.uint8)
-        lut[near[ys, xs]] = zones[ys, xs]
-        zones[small] = lut[near[small]]
+        zones[small] = zones[keep][near[small] - 1]
     return zones
 
 
@@ -690,11 +752,24 @@ def _process_tree_zones(mask, **kwargs):
     if bands is not None:
         key += bands.astype(np.int64) * 65536
     on = mask > 0
+    if kwargs.get('forest_edges') is not None and kwargs.get('forest_extent') is not None:
+        if kwargs.get('forest_extent_dist_m') is None:
+            kwargs['forest_extent_dist_m'] = (
+                cv2.distanceTransform(kwargs['forest_extent'].astype(np.uint8), cv2.DIST_L2, 5)
+                * float(kwargs['m_per_px'])
+            )
+        if kwargs.get('edge_width') is not None and kwargs.get('edge_width_max_m') is None:
+            kwargs['edge_width_max_m'] = float(kwargs['edge_width'].max())
     polys = []
     for k in np.unique(key[on]):
         part_on = on & (key == k)
+        ys_k, xs_k = np.nonzero(part_on)
+        if not ys_k.size:
+            continue
+        x0, x1 = int(xs_k.min()), int(xs_k.max()) + 1
+        y0, y1 = int(ys_k.min()), int(ys_k.max()) + 1
         part = np.where(part_on, mask, 0).astype(np.uint8)
-        part_kwargs = dict(kwargs)
+        part_kwargs = dict(kwargs, search_bbox=(x0, y0, x1, y1))
         level = int(k) % 256
         if levels is not None and level != _NO_CAP:
             part_kwargs['height_cap'] = FOREST_HEIGHTS.CAP_LEVELS_M[level - 1]
@@ -918,7 +993,7 @@ def _crown_plant_polys(sites, lat_n, lat_s, lon_w, lon_e, tile_lat, tile_lon):
     return [(path, POINT_MODE + 255, points) for path, points in groups.items()]
 
 
-def _woody_blocked(canopy_inside, airports, lat_n, lat_s, lon_w, lon_e):
+def _woody_blocked(canopy_inside, airports, lat_n, lat_s, lon_w, lon_e, airfield_mask=None):
     """Where woods from the texture may not go: where the canopy network
     decides, or with veg_texture_woody_airports only the airfield part of it
     (runway strips and pavement). None: nowhere."""
@@ -926,7 +1001,9 @@ def _woody_blocked(canopy_inside, airports, lat_n, lat_s, lon_w, lon_e):
         return None
     if not _texture_woody_airports():
         return canopy_inside
-    blocked = canopy_inside & _airfield_mask(airports, lat_n, lat_s, lon_w, lon_e, *canopy_inside.shape)
+    af = (airfield_mask if airfield_mask is not None and airfield_mask.shape == canopy_inside.shape
+          else _airfield_mask(airports, lat_n, lat_s, lon_w, lon_e, *canopy_inside.shape))
+    blocked = canopy_inside & af
     return blocked if blocked.any() else None
 
 
@@ -935,12 +1012,41 @@ def _use_texture_tree_check(zl):
     return LOWZOOM.applies(zl) and _texture_tree_check_enabled()
 
 
-def _upscaled_trees(model, device, img, proc):
+def _upscaled_trees(model, device, img, proc, skip_mask=None):
     """Tree pixels (class or tree support) of ``img`` read UPSCALE_FACTOR times larger,
-    at ``img``'s size: a pixel is tree when at least half of its enlarged pixels are."""
+    at ``img``'s size: a pixel is tree when at least half of its enlarged pixels are.
+
+    ``skip_mask`` (optional 1x bool array) marks pixels whose 2x prediction
+    cannot change the output (already tree, mesh water, or covered by higher-ZL
+    textures). Patches lying wholly inside ``skip_mask`` are skipped before
+    SegFormer inference.
+    """
     h, w = img.shape[:2]
+    skip_patch = None
+    if skip_mask is not None and skip_mask.shape == (h, w):
+        need = (~skip_mask).astype(np.uint8)
+        if not need.any():
+            return np.zeros((h, w), dtype=bool)
+        need_int = cv2.integral(need, sdepth=cv2.CV_32S)
+        f = int(UPSCALE_FACTOR)
+
+        def skip_patch(row, col, ph, pw):
+            y0 = row // f
+            x0 = col // f
+            y1 = min(h, (row + ph + f - 1) // f)
+            x1 = min(w, (col + pw + f - 1) // f)
+            return (
+                int(need_int[y1, x1]) - int(need_int[y0, x1])
+                - int(need_int[y1, x0]) + int(need_int[y0, x0])
+            ) == 0
+
     big = cv2.resize(img, (w * UPSCALE_FACTOR, h * UPSCALE_FACTOR), interpolation=cv2.INTER_CUBIC)
-    cls_map, weak = SEGFORMER.run_inference(model, device, big, proc, tree_support=True)
+    if skip_patch is not None:
+        cls_map, weak = SEGFORMER.run_inference(
+            model, device, big, proc, tree_support=True, skip_patch=skip_patch
+        )
+    else:
+        cls_map, weak = SEGFORMER.run_inference(model, device, big, proc, tree_support=True)
     tree = cls_map == SEGFORMER.CLASS_TREE
     if weak is not None:
         tree |= weak
@@ -983,7 +1089,8 @@ def _canopy_seg_min_h():
 
 
 def _woody_known_ignore(veg_map, tree_support, upscale_trees, lowzoom_tree, canopy_maps,
-                        mesh_water_mask, tile_airports, lat_n, lat_s, lon_w, lon_e):
+                        mesh_water_mask, tile_airports, lat_n, lat_s, lon_w, lon_e,
+                        canopy_inside=None, airfield_mask=None):
     """(trees the models plant, pixels whose woody result does not matter) at
     the class map's size, so the texture crown search only looks where it
     can add trees. Mirrors how the tree mask is put together below, without
@@ -1013,14 +1120,17 @@ def _woody_known_ignore(veg_map, tree_support, upscale_trees, lowzoom_tree, cano
     if mesh_water_mask is not None and mesh_water_mask.shape == shape:
         ignore |= mesh_water_mask > 0
     if canopy_maps is not None:
-        if _canopy_airports_only():
+        if canopy_inside is not None and canopy_inside.shape == shape:
+            inside = canopy_inside
+        elif _canopy_airports_only():
             inside = _canopy_decides_mask(tile_airports, lat_n, lat_s, lon_w, lon_e, *shape)
         else:
             inside = np.ones(shape, bool)
         if inside is not None:
             # there the canopy network's own trees are what gets planted
             known = np.where(inside, CANOPY.tree_mask(canopy_maps, shape, *_canopy_rule()), known)
-            blocked = _woody_blocked(inside, tile_airports, lat_n, lat_s, lon_w, lon_e)
+            blocked = _woody_blocked(inside, tile_airports, lat_n, lat_s, lon_w, lon_e,
+                                     airfield_mask=airfield_mask)
             if blocked is not None:
                 ignore |= blocked
     return known, ignore
@@ -1072,8 +1182,8 @@ ROW_MIN_AREA_M2 = 60.0
 def _narrow_rows(tree_mask, m_per_px):
     """The parts of ``tree_mask`` narrower than ROW_MAX_WIDTH_M, as long strips."""
     r = max(1, int(ROW_MAX_WIDTH_M / 2.0 / m_per_px))
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-    thin = cv2.bitwise_and(tree_mask, cv2.bitwise_not(cv2.morphologyEx(tree_mask, cv2.MORPH_OPEN, k)))
+    opened = _open_disk(tree_mask, r)
+    thin = cv2.bitwise_and(tree_mask, cv2.bitwise_not(opened))
     n, labels, stats, _ = cv2.connectedComponentsWithStats(thin, 8)
     if n <= 1:
         return np.zeros(tree_mask.shape, bool)
@@ -1195,7 +1305,7 @@ def _airfield_mask(airports, lat_n, lat_s, lon_w, lon_e, img_h, img_w):
                 cv2.fillPoly(out, [np.array([px(*p) for p in outer], np.int32)], 1)
     grow = max(1, int(round(AIRFIELD_CLEAR_M / max(1e-6, min(mpp_x, mpp_y)))))
     if out.any():
-        out = cv2.dilate(out, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1,) * 2))
+        out = _dilate_disk(out, grow)
     for a in airports:
         for r in a.runways or ():
             half = APT.STRIP_HALF_WIDTH_M[0] if r.width >= 30.0 else APT.STRIP_HALF_WIDTH_M[1]
@@ -1646,10 +1756,7 @@ def _build_residential_context_mask(residential_polys, residential_roads,
             RESIDENTIAL_FALLBACK_BUFFER_PX_MIN,
             int(round(RESIDENTIAL_FALLBACK_BUFFER_M / max(mpp, 1e-6))),
         )
-        road_kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, (road_buffer_px * 2 + 1, road_buffer_px * 2 + 1)
-        )
-        return cv2.dilate(road_mask, road_kernel), 'OSM neighborhood roads'
+        return _dilate_disk(road_mask, road_buffer_px), 'OSM neighborhood roads'
 
     return None, 'unavailable'
 
@@ -2394,10 +2501,7 @@ def _contour_fill_stats(cnt, m_per_px, include_ring=True):
     }
     if include_ring:
         ring_px = max(2, int(round(CONTEXT_RING_M / max(m_per_px, 1e-6))))
-        ring_kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, (ring_px * 2 + 1, ring_px * 2 + 1)
-        )
-        outer = cv2.dilate(fill, ring_kernel)
+        outer = _dilate_disk(fill, ring_px)
         ring = cv2.subtract(outer, fill)
         result['ring'] = ring
         result['ring_area_px'] = int(ring.sum())
@@ -2558,10 +2662,11 @@ def _crown_points(mask, prepared, m_per_px, spacing_m=POINT_TREE_SPACING_M):
 def _write_point_windings(f, pts):
     """Point-mode forest: one tree per point, so the ring is never closed."""
     for start in range(0, len(pts), MAX_RING_PTS):
-        f.write("BEGIN_WINDING\n")
-        for lo, la in pts[start:start + MAX_RING_PTS]:
-            f.write(f"POLYGON_POINT {lo:.7f} {la:.7f}\n")
-        f.write("END_WINDING\n")
+        chunk = pts[start:start + MAX_RING_PTS]
+        lines = ["BEGIN_WINDING\n"]
+        lines.extend(f"POLYGON_POINT {lo:.7f} {la:.7f}\n" for lo, la in chunk)
+        lines.append("END_WINDING\n")
+        f.write("".join(lines))
 
 
 def _capped_holes(holes, outline_pts):
@@ -2596,10 +2701,10 @@ def _thinned_ring(ring_pts):
 
 def _write_winding(f, ring_pts):
     pts = _thinned_ring(ring_pts)
-    f.write("BEGIN_WINDING\n")
-    for lo, la in pts:
-        f.write(f"POLYGON_POINT {lo:.7f} {la:.7f}\n")
-    f.write("END_WINDING\n")
+    lines = ["BEGIN_WINDING\n"]
+    lines.extend(f"POLYGON_POINT {lo:.7f} {la:.7f}\n" for lo, la in pts)
+    lines.append("END_WINDING\n")
+    f.write("".join(lines))
 
 
 # ── Per-DDS mask processing ───────────────────────────────────────────────────
@@ -2614,7 +2719,8 @@ def _process_dds_mask(mask, veg_cls, img_w, img_h,
                       forest_spacing=None, gap_certain=None, canopy_height=None,
                       forest_heights=None, forest_height_map=None, height_cap=None,
                       texture_density=None, forest_edges=None, forest_extent=None,
-                      edge_width=None):
+                      edge_width=None, search_bbox=None,
+                      forest_extent_dist_m=None, edge_width_max_m=None):
     """Extract polygons from one DDS class mask. Returns list of (path, density, ring).
 
     ``texture_density`` (O4_Veg_Density) replaces the fixed density of forest
@@ -2647,9 +2753,27 @@ def _process_dds_mask(mask, veg_cls, img_w, img_h,
     hole_min_m2 = _forest_hole_min_m2()
     spacing_rules = _spacing_rules_enabled() and forest_spacing is not None
     point_cells, certain_cells, unsure_cells = _cell_rules()
-    cnts, hier = cv2.findContours(
-        mask, cv2.RETR_CCOMP if with_holes else cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-    )
+    if search_bbox is not None:
+        sx0, sy0, sx1, sy1 = search_bbox
+        cnts, hier = cv2.findContours(
+            mask[sy0:sy1, sx0:sx1],
+            cv2.RETR_CCOMP if with_holes else cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
+            offset=(sx0, sy0),
+        )
+    else:
+        cnts, hier = cv2.findContours(
+            mask, cv2.RETR_CCOMP if with_holes else cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+    if (forest_edges is not None and forest_extent is not None and edge_width is not None
+            and veg_cls == SEGFORMER.CLASS_TREE):
+        if forest_extent_dist_m is None:
+            forest_extent_dist_m = (
+                cv2.distanceTransform(forest_extent.astype(np.uint8), cv2.DIST_L2, 5)
+                * float(m_per_px)
+            )
+        if edge_width_max_m is None:
+            edge_width_max_m = float(edge_width.max())
     holes_of = {}
     if with_holes and hier is not None:
         for i, (_nxt, _prv, _child, parent) in enumerate(hier[0]):
@@ -2863,7 +2987,9 @@ def _process_dds_mask(mask, veg_cls, img_w, img_h,
                     cnt, [hc for _hr, hc in kept_holes], forest_extent, edge_width,
                     m_per_px, img_w, img_h, lat_n, lat_s, lon_w, lon_e,
                     inset_m=_forest_edge_inset_m(), core_simplify_px=simplify_px,
-                    core_min_m2=core_min_m2)
+                    core_min_m2=core_min_m2,
+                    extent_dist_m=forest_extent_dist_m,
+                    width_max_m=edge_width_max_m)
         if core:
             # The forest's own trees stand back from the open edge (inset).
             polys.extend((fpath, dsf_den, part) for part in core)
@@ -3444,214 +3570,34 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         ):
             time.sleep(0.2)
         timings['bld_wait'] += time.perf_counter() - _t
-    n_textures = sum(1 for f in files if STD_RE.match(f))
-    n_started = 0
-    PROG.emit(ev="items", done=0, total=n_textures)
+    valid_items = []
     for idx, fname in enumerate(files, 1):
         m = STD_RE.match(fname)
-        if not m: continue
-        # Starting this one means the ones before it are done.
-        PROG.emit(ev="items", done=n_started)
-        n_started += 1
-        _dds_cache_files = _dds_cache_paths(fname)
-        if disable_cache:
-            # Delete stale per-DDS cache before this DDS starts. Keep the
-            # building placement cache only until we've consumed it below.
-            _pre_dds_cleanup = tuple(
-                path for path in _dds_cache_files
-                if not (bld_excl_m > 0 and path.endswith('_bld.pkl'))
-                and not (reuse_bld_seg and path.endswith(('_veg.npy', '_vegtree.npy', '_vegprob.npy')))
-            )
-            _remove_cache_files(
-                _pre_dds_cleanup
-            )
-        til_y_top  = int(m.group(1))
-        til_x_left = int(m.group(2))
-        zl         = int(m.group(4))
-        use_lowzoom = _use_texture_tree_check(zl)
+        if m:
+            valid_items.append((idx, fname, m))
+    n_textures = len(valid_items)
+    n_done = 0
+    PROG.emit(ev="items", done=0, total=n_textures)
 
-        lat_n, lat_s, lon_w, lon_e = dds_bounds(til_y_top, til_x_left, zl)
-
-        infer_factor = _veg_infer_factor(zl)
-        if infer_factor > 1:
-            # Not the building pass's map: never wait for or reuse it.
-            cache_path = os.path.join(
-                cache_dir, fname.replace('.dds', f'_z{VEG_INFER_MAX_ZL}_veg.npy')
-            )
-            use_bld_seg = False
-        else:
-            cache_path = os.path.join(cache_dir, fname.replace('.dds', '_veg.npy'))
-            use_bld_seg = reuse_bld_seg
-        tree_support_path = SEGFORMER.tree_support_cache_path(cache_path)
-        # ZL18+ keeps its SegFormer support and OSM rescue under the merge.
-        seg_extras = not use_lowzoom or infer_factor > 1
-        want_tree_support = seg_extras and SEGFORMER.tree_support_enabled()
-        tree_support = None
-        tree_prob_path = SEGFORMER.tree_prob_cache_path(cache_path)
-        want_tree_prob = _texture_density_enabled()
-        tree_prob = None
-        img = None
-        veg_map = None
-        mesh_water_mask = None
-        mesh_water_full = False
-        if use_bld_seg:
-            _wait_for_bld_seg(cache_path)
-        if (not disable_cache or use_bld_seg) and os.path.exists(cache_path):
-            _t = time.perf_counter()
-            veg_map = _load_shared_npy(cache_path)
-            timings['cache_load'] += time.perf_counter() - _t
-            img_h, img_w = veg_map.shape[:2]
-            _t = time.perf_counter()
-            mesh_water_mask = _rasterize_mesh_water_mask(
-                mesh_water_index, lat_n, lat_s, lon_w, lon_e, img_h, img_w
-            )
-            timings['mesh_water'] += time.perf_counter() - _t
-            mesh_water_px = int(np.count_nonzero(mesh_water_mask)) if mesh_water_mask is not None else 0
-            mesh_water_full = mesh_water_px == int(img_h * img_w)
-            if (
-                not mesh_water_full and
-                bool(np.all(veg_map == SEGFORMER.CLASS_WATER))
-            ):
-                veg_map = None
-                try:
-                    os.remove(cache_path)
-                except OSError:
-                    pass
-                verbose_print(f"  [{idx}/{n_files}] {fname}  (stale all-water cache ignored)", flush=True)
-            else:
-                if want_tree_support and not mesh_water_full:
-                    tree_support = SEGFORMER.load_tree_support(tree_support_path, veg_map.shape)
-                    if tree_support is None:
-                        # Class map cached without its tree-support mask: infer again.
-                        veg_map = None
-                        verbose_print(f"  [{idx}/{n_files}] {fname}  (no tree-support cache; re-inferring)", flush=True)
-                if veg_map is not None and want_tree_prob and not mesh_water_full:
-                    tree_prob = SEGFORMER.load_tree_prob(tree_prob_path)
-                    if tree_prob is None:
-                        veg_map = None
-                        verbose_print(f"  [{idx}/{n_files}] {fname}  (no P(tree) cache; re-inferring)", flush=True)
-                if veg_map is not None:
-                    print(f"  [{idx}/{n_files}] {fname}  (cached)", flush=True)
-        if veg_map is None:
-            print(f"  [{idx}/{n_files}] {fname}  (inferring…)", flush=True)
-            _t = time.perf_counter()
-            img = _load_source_image(fname, _source_mode, _orthophoto_dir)
-            if img is None:
-                if disable_cache:
-                    _remove_cache_files(_dds_cache_files)
-                continue
-            timings['dds_load'] += time.perf_counter() - _t
-            img_h, img_w = img.shape[:2]
-            _t = time.perf_counter()
-            mesh_water_mask = _rasterize_mesh_water_mask(
-                mesh_water_index, lat_n, lat_s, lon_w, lon_e, img_h, img_w
-            )
-            timings['mesh_water'] += time.perf_counter() - _t
-            mesh_water_full = (
-                mesh_water_mask is not None and
-                int(np.count_nonzero(mesh_water_mask)) == int(img_h * img_w)
-            )
-            if mesh_water_full:
-                veg_map = np.full((img_h, img_w), SEGFORMER.CLASS_WATER, dtype=np.int8)
-                verbose_print(f"    {fname}: mesh water full; inference skipped", flush=True)
-            else:
-                if model is None:
-                    model, proc, device = SEGFORMER.load_vegetation_model(device)
-                _t = time.perf_counter()
-                if want_tree_prob:
-                    veg_map, tree_support, tree_prob = SEGFORMER.run_inference_downscaled(
-                        model, device, img, proc, tree_support=want_tree_support,
-                        factor=infer_factor, tree_prob=True,
-                    )
-                elif want_tree_support:
-                    veg_map, tree_support = SEGFORMER.run_inference_downscaled(
-                        model, device, img, proc, tree_support=True,
-                        factor=infer_factor,
-                    )
-                else:
-                    veg_map = SEGFORMER.run_inference_downscaled(
-                        model, device, img, proc, factor=infer_factor
-                    )
-                timings['inference'] += time.perf_counter() - _t
-            if not disable_cache and not mesh_water_full:
-                np.save(cache_path, veg_map)
-                if tree_support is not None:
-                    SEGFORMER.save_tree_support(tree_support_path, tree_support)
-                if tree_prob is not None:
-                    SEGFORMER.save_array_atomic(tree_prob_path, tree_prob)
-
-        # ZL18+ textures: canopy height from the ortho, which decides the trees
-        # inside airport boundaries and sizes them everywhere.
-        canopy_maps = None
-        canopy_path = os.path.join(cache_dir, fname.replace('.dds', '_vegcanopy.npy'))
-        if infer_factor > 1 and _canopy_enabled() and not mesh_water_full:
-            if not disable_cache and os.path.exists(canopy_path):
-                canopy_maps = np.load(canopy_path)
-                if canopy_maps.ndim != 3 or canopy_maps.shape[0] != 1 + len(CANOPY.LEVELS_M):
-                    canopy_maps = None   # heights-only cache from before the confidence maps
-            if canopy_maps is None:
-                if not canopy_tried:
-                    canopy_tried = True
-                    canopy_model = CANOPY.CanopyModel.load(CANOPY.default_model_dir(cache_dir))
-                if canopy_model is not None:
-                    if img is None:
-                        img = _load_source_image(fname, _source_mode, _orthophoto_dir)
-                    if img is not None:
-                        _t = time.perf_counter()
-                        try:
-                            canopy_maps = canopy_model.maps(img, zl)
-                        except Exception as exc:
-                            print(f"    [Canopy] {fname}: failed ({exc}); SegFormer trees "
-                                  f"for the rest of this tile", flush=True)
-                            canopy_model = None
-                        timings['canopy'] += time.perf_counter() - _t
-                        if canopy_maps is not None and not disable_cache:
-                            np.save(canopy_path, canopy_maps)
-            # Relief from real heights (O4_Height_Relief, after the overlays).
-            HRELIEF.save_canopy_sidecar(cache_dir, fname, canopy_maps)
-
-        # Enlarged-image support up to ZL16, unless the texture tree check covers the texture.
-        upscale_trees = None
-        upscale_path = os.path.join(cache_dir, fname.replace('.dds', '_veg2x.npy'))
-        if (not use_lowzoom and zl <= UPSCALE_MAX_ZL and infer_factor == 1 and _upscale_gap_trees_enabled()
-                and not mesh_water_full):
-            if not disable_cache and os.path.exists(upscale_path):
-                upscale_trees = SEGFORMER.load_tree_support(upscale_path, veg_map.shape)
-            if upscale_trees is None:
-                if img is None:
-                    img = _load_source_image(fname, _source_mode, _orthophoto_dir)
-                if img is not None:
-                    if model is None:
-                        model, proc, device = SEGFORMER.load_vegetation_model(device)
-                    _t = time.perf_counter()
-                    upscale_trees = _upscaled_trees(model, device, img, proc)
-                    timings['inference'] += time.perf_counter() - _t
-                    if upscale_trees.shape != veg_map.shape:
-                        upscale_trees = None
-                    elif not disable_cache:
-                        SEGFORMER.save_tree_support(upscale_path, upscale_trees)
-
-        if disable_cache:
-            veg_cache_stat = None
-        else:
+    def _veg_cpu_workers():
+        raw = os.environ.get("O4_VEG_CPU_WORKERS", "").strip()
+        if raw:
             try:
-                _veg_st = os.stat(cache_path)
-                veg_cache_stat = (_veg_st.st_mtime_ns, _veg_st.st_size)
-                if tree_support is not None:
-                    _ts_st = os.stat(tree_support_path)
-                    veg_cache_stat += (_ts_st.st_mtime_ns, _ts_st.st_size)
-                if tree_prob is not None:
-                    _tp_st = os.stat(tree_prob_path)
-                    veg_cache_stat += (_tp_st.st_mtime_ns, _tp_st.st_size)
-                if canopy_maps is not None:
-                    _cn_st = os.stat(canopy_path)
-                    veg_cache_stat += (_cn_st.st_mtime_ns, _cn_st.st_size)
-                if upscale_trees is not None:
-                    _up_st = os.stat(upscale_path)
-                    veg_cache_stat += (_up_st.st_mtime_ns, _up_st.st_size)
-            except OSError:
-                veg_cache_stat = None
+                return max(1, int(raw))
+            except ValueError:
+                pass
+        return min(4, max(1, (os.cpu_count() or 2) // 2))
 
+    cpu_workers = _veg_cpu_workers() if n_textures > 1 else 1
+
+    def _process_dds_cpu(
+        fname, zl, use_lowzoom, seg_extras, lat_n, lat_s, lon_w, lon_e,
+        img, veg_map, tree_support, tree_prob, canopy_maps, upscale_trees,
+        mesh_water_mask, mesh_water_full, veg_cache_stat, _dds_cache_files,
+    ):
+        dt = {}
+        bld_used_inc = 0
+        bld_missing_inc = 0
         img_h, img_w = veg_map.shape
         mpp = dds_m_per_px(lat_n, lat_s, lon_w, lon_e, img_h, img_w)
 
@@ -3665,21 +3611,41 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
                 if img is None:
                     _t = time.perf_counter()
                     img = _load_source_image(fname, _source_mode, _orthophoto_dir)
-                    timings['dds_load'] += time.perf_counter() - _t
+                    dt['dds_load'] = dt.get('dds_load', 0.0) + (time.perf_counter() - _t)
                 if img is None:
                     print(f"    [Veg] {fname}: the texture tree check needs the source image, which could not be read; texture skipped", flush=True)
-                    if disable_cache:
-                        _remove_cache_files(_dds_cache_files)
-                    continue
+                    return [], {}, 0, 0, dt, _dds_cache_files
                 _t = time.perf_counter()
                 lowzoom_tree = LOWZOOM.tree_mask(
                     img, veg_map,
                     LOWZOOM.metres_per_pixel(lat_n, lat_s, lon_w, lon_e, img_h, img_w),
                     forest_class=SEGFORMER.CLASS_TREE,
                 )
-                timings['lowzoom'] += time.perf_counter() - _t
+                dt['lowzoom'] = dt.get('lowzoom', 0.0) + (time.perf_counter() - _t)
             # RGB can change independently of the reusable SegFormer cache.
             lowzoom_sig = (LOWZOOM.SIGNATURE, hashlib.sha256(lowzoom_tree.tobytes()).hexdigest())
+
+        # Cache per-texture airfield and canopy-inside masks at native size so
+        # _woody_known_ignore, _woody_blocked, and ground_peaks don't recompute them.
+        _af_cache = {}
+
+        def _get_airfield_mask(h, w):
+            key = (h, w)
+            af = _af_cache.get(key)
+            if af is None:
+                af = _airfield_mask(tile_airports, lat_n, lat_s, lon_w, lon_e, h, w)
+                _af_cache[key] = af
+            return af
+
+        _native_canopy_inside = None
+        _native_canopy_computed = False
+        if canopy_maps is not None:
+            _native_canopy_computed = True
+            if _canopy_airports_only():
+                _native_canopy_inside = _canopy_decides_mask(
+                    tile_airports, lat_n, lat_s, lon_w, lon_e, img_h, img_w)
+            else:
+                _native_canopy_inside = np.ones((img_h, img_w), bool)
 
         # Woods both tree models miss, read from the texture (veg_texture_woody).
         woody_tree = None
@@ -3689,27 +3655,35 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
             if img is None:
                 _t = time.perf_counter()
                 img = _load_source_image(fname, _source_mode, _orthophoto_dir)
-                timings['dds_load'] += time.perf_counter() - _t
+                dt['dds_load'] = dt.get('dds_load', 0.0) + (time.perf_counter() - _t)
             if img is None:
                 print(f"    [Veg] {fname}: woods from the texture need the source image, which could not be read; skipped", flush=True)
             elif img.shape[:2] != veg_map.shape:
                 print(f"    [Veg] {fname}: texture and class map sizes differ; woods from the texture skipped", flush=True)
             else:
                 _t = time.perf_counter()
+                af_native = (
+                    _get_airfield_mask(img_h, img_w)
+                    if canopy_maps is not None and _native_canopy_inside is not None and _texture_woody_airports()
+                    else None
+                )
                 known, ignore = _woody_known_ignore(
                     veg_map, tree_support, upscale_trees, lowzoom_tree, canopy_maps,
-                    mesh_water_mask, tile_airports, lat_n, lat_s, lon_w, lon_e)
+                    mesh_water_mask, tile_airports, lat_n, lat_s, lon_w, lon_e,
+                    canopy_inside=_native_canopy_inside, airfield_mask=af_native)
                 woody_tree = WOODY.woody_mask(
                     img, mpp, zl, known=known, ignore=ignore,
                     ground_peaks=ground_peaks if crown_plants and canopy_maps is not None else None)
                 # Not over what SegFormer calls water (dark rivers and ponds).
                 woody_tree[veg_map == SEGFORMER.CLASS_WATER] = 0
-                timings['woody'] += time.perf_counter() - _t
+                dt['woody'] = dt.get('woody', 0.0) + (time.perf_counter() - _t)
                 woody_sig = (WOODY.SIGNATURE, hashlib.sha256(woody_tree.tobytes()).hexdigest(),
                              _texture_woody_airports())
 
         # Optionally downsample to a coarser resolution to reduce polygon count
+        downsampled = False
         if res_m is not None and res_m > mpp:
+            downsampled = True
             scale   = mpp / res_m
             new_w   = max(64, int(img_w * scale))
             new_h   = max(64, int(img_h * scale))
@@ -3744,13 +3718,10 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         min_area_px = max(1, min_area_m2   / (mpp * mpp))
         simplify_px = max(1.0, simplify_m  / mpp)
 
-        kc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_px*2+1,)*2)
-        ko = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_px*2+1, )*2)
-
         def _morph(raw):
-            m = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, kc)
-            m = cv2.morphologyEx(m,   cv2.MORPH_OPEN,  ko)
-            return m
+            m_out = _close_disk(raw, close_px)
+            m_out = _open_disk(m_out, open_px)
+            return m_out
 
         tree_raw = (veg_map == SEGFORMER.CLASS_TREE)
         if tree_support is not None:
@@ -3762,11 +3733,17 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         airport_sig = None
         if canopy_maps is not None:
             if _canopy_airports_only():
-                canopy_inside = _canopy_decides_mask(
-                    tile_airports, lat_n, lat_s, lon_w, lon_e, img_h, img_w)
+                if _native_canopy_computed and not downsampled:
+                    canopy_inside = _native_canopy_inside
+                else:
+                    canopy_inside = _canopy_decides_mask(
+                        tile_airports, lat_n, lat_s, lon_w, lon_e, img_h, img_w)
                 airport_sig = _airports_signature(tile_airports) if canopy_inside is not None else ()
             else:
-                canopy_inside = np.ones((img_h, img_w), bool)
+                canopy_inside = (
+                    _native_canopy_inside if (_native_canopy_computed and not downsampled)
+                    else np.ones((img_h, img_w), bool)
+                )
         if canopy_inside is not None:
             rows = _narrow_rows(_morph(tree_raw.astype(np.uint8)), mpp)
             canopy_tree = CANOPY.tree_mask(canopy_maps, (img_h, img_w), *_canopy_rule()) | rows
@@ -3788,25 +3765,27 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
             # ZL18+: the merge also keeps the canopy trees; airports stay canopy-decided.
             merged = lowzoom_tree | tree_mask if canopy_added is not None else lowzoom_tree
             tree_mask = np.where(canopy_inside, tree_mask, merged) if canopy_inside is not None else merged.copy()
+        blocked = None
         if woody_tree is not None:
             # Added to both models' trees; where the canopy network decides
             # (airports, the airfield), it still does, unless
             # veg_texture_woody_airports lets them in off the airfield.
-            blocked = _woody_blocked(canopy_inside, tile_airports, lat_n, lat_s, lon_w, lon_e)
+            af_cur = _get_airfield_mask(img_h, img_w) if (canopy_inside is not None and _texture_woody_airports()) else None
+            blocked = _woody_blocked(canopy_inside, tile_airports, lat_n, lat_s, lon_w, lon_e,
+                                     airfield_mask=af_cur)
             added = woody_tree if blocked is None else woody_tree & ~blocked
             tree_mask = tree_mask | added
 
         # ── Exclusion layer 1: SegFormer CLASS_BUILDING / CLASS_ROAD / CLASS_DEVELOPED
         # Dilate by excl_buffer_m to catch morphological bleed from close operation
         excl_px = max(1, int(excl_buffer_m / mpp))
-        ke = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (excl_px*2+1,)*2)
         excl_raw  = ((veg_map == SEGFORMER.CLASS_BUILDING) |
                      (veg_map == SEGFORMER.CLASS_ROAD)     |
                      (veg_map == SEGFORMER.CLASS_DEVELOPED))
         if upscale_trees is not None:
             excl_raw &= ~upscale_trees   # garden and street trees the 1x map gave to the houses
         excl_raw = excl_raw.astype(np.uint8)
-        segformer_excl_mask = cv2.dilate(excl_raw, ke)
+        segformer_excl_mask = _dilate_disk(excl_raw, excl_px)
         excl_mask = segformer_excl_mask.copy()
         if mesh_water_mask is not None and mesh_water_mask.any():
             excl_mask = cv2.bitwise_or(excl_mask, mesh_water_mask)
@@ -3832,7 +3811,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         if not disable_cache:
             _t = time.perf_counter()
             _mask_cached = _load_dds_mask_cache(_mask_cache_file, _mask_cache_key)
-            timings['mask_cache'] += time.perf_counter() - _t
+            dt['mask_cache'] = dt.get('mask_cache', 0.0) + (time.perf_counter() - _t)
         if _mask_cached is not None:
             road_excl = _mask_cached.get('road_excl')
             bld_excl_mask = _mask_cached.get('bld_excl_mask')
@@ -3842,9 +3821,9 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
             excl_zone_mask = _mask_cached.get('excl_zone_mask')
             cached_context_masks = _mask_cached.get('context_masks', {})
             if _bld_cache_stat is not None:
-                n_bld_excl_used += 1
+                bld_used_inc += 1
             elif bld_excl_m > 0:
-                n_bld_excl_missing += 1
+                bld_missing_inc += 1
         else:
             road_excl = None
             bld_excl_mask = None
@@ -3855,22 +3834,17 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
             cached_context_masks = {}
 
         # ── Exclusion layer 2: OSM roads + SimHeaven network + railways
-        # Each way is drawn at 2×half_width_m thickness for granular, type-aware clearance
         if road_excl is None and all_road_ways:
             _t = time.perf_counter()
             local_road_ways = _roads_for_bounds(
                 all_road_index, lat_n, lat_s, lon_w, lon_e, pad_deg=0.001)
             road_excl = _rasterize_roads_typed(
                 local_road_ways, lat_n, lat_s, lon_w, lon_e, img_h, img_w, mpp)
-            timings['road_excl'] += time.perf_counter() - _t
+            dt['road_excl'] = dt.get('road_excl', 0.0) + (time.perf_counter() - _t)
         if road_excl is not None:
             excl_mask = cv2.bitwise_or(excl_mask, road_excl)
 
         # ── Exclusion layer 3: placed building objects from bld overlay ──────
-        # Read the per-DDS placement cache written by src/scripts/generate_bld_overlay.
-        # Use a loose circular buffer (bld_excl_m) — much larger than the
-        # building-to-building 3 m margin — so trees stay clear of structures
-        # without being pushed too far back from the building edge.
         if bld_excl_m > 0 and bld_excl_mask is None:
             _t = time.perf_counter()
             import pickle as _pickle
@@ -3886,12 +3860,12 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
                         _bpy = int((lat_n - _o_lat) / (lat_n - lat_s) * img_h)
                         if 0 <= _bpx < img_w and 0 <= _bpy < img_h:
                             cv2.circle(bld_excl_mask, (_bpx, _bpy), _bld_r, 1, -1)
-                    n_bld_excl_used += 1
+                    bld_used_inc += 1
                 except Exception as _e:
                     print(f"    bld exclusion: failed to load pkl — {_e}", flush=True)
             else:
-                n_bld_excl_missing += 1
-            timings['bld_excl'] += time.perf_counter() - _t
+                bld_missing_inc += 1
+            dt['bld_excl'] = dt.get('bld_excl', 0.0) + (time.perf_counter() - _t)
         if bld_excl_mask is not None:
             excl_mask = cv2.bitwise_or(excl_mask, bld_excl_mask)
         if disable_cache and bld_excl_m > 0:
@@ -3912,10 +3886,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
                     )
                     if simheaven_building_buffer_m > 0 and sh_bld_poly_mask.any():
                         sh_bld_poly_px = max(1, int(simheaven_building_buffer_m / mpp))
-                        k_sh_poly = cv2.getStructuringElement(
-                            cv2.MORPH_ELLIPSE, (sh_bld_poly_px * 2 + 1, sh_bld_poly_px * 2 + 1)
-                        )
-                        sh_bld_poly_mask = cv2.dilate(sh_bld_poly_mask, k_sh_poly)
+                        sh_bld_poly_mask = _dilate_disk(sh_bld_poly_mask, sh_bld_poly_px)
             if sh_bld_obj_mask is None:
                 local_sh_bld_objects = _simheaven_objects_for_bounds(
                     sh_bld_index, lat_n, lat_s, lon_w, lon_e, pad_deg=0.002
@@ -3925,7 +3896,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
                         local_sh_bld_objects, lat_n, lat_s, lon_w, lon_e,
                         img_h, img_w, mpp, margin_m=max(0.0, float(simheaven_building_buffer_m))
                     )
-            timings['bld_excl'] += time.perf_counter() - _t
+            dt['bld_excl'] = dt.get('bld_excl', 0.0) + (time.perf_counter() - _t)
         if sh_bld_poly_mask is not None:
             excl_mask = cv2.bitwise_or(excl_mask, sh_bld_poly_mask)
         if sh_bld_obj_mask is not None:
@@ -3947,12 +3918,9 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
                 buffer_m = layer['buffer_m']
                 if buffer_m > 0 and layer_mask.any():
                     buffer_px = max(1, int(buffer_m / mpp))
-                    k_layer = cv2.getStructuringElement(
-                        cv2.MORPH_ELLIPSE, (buffer_px * 2 + 1, buffer_px * 2 + 1)
-                    )
-                    layer_mask = cv2.dilate(layer_mask, k_layer)
+                    layer_mask = _dilate_disk(layer_mask, buffer_px)
                 forest_excl_mask = cv2.bitwise_or(forest_excl_mask, layer_mask)
-            timings['forest_layer_excl'] += time.perf_counter() - _t
+            dt['forest_layer_excl'] = dt.get('forest_layer_excl', 0.0) + (time.perf_counter() - _t)
         if forest_excl_mask is not None:
             excl_mask = cv2.bitwise_or(excl_mask, forest_excl_mask)
 
@@ -3966,7 +3934,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
                 excl_zone_mask = _rasterize_polygons(
                     local_excl_zones, lat_n, lat_s, lon_w, lon_e, img_h, img_w
                 )
-            timings['excl_zones'] += time.perf_counter() - _t
+            dt['excl_zones'] = dt.get('excl_zones', 0.0) + (time.perf_counter() - _t)
         if excl_zone_mask is not None:
             excl_mask = cv2.bitwise_or(excl_mask, excl_zone_mask)
 
@@ -4062,7 +4030,10 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         # (mesh water, roads, buildings, airport zones) still cut it back.
         _osm_forest = local_context_masks.get('forest')
         if seg_extras and _osm_forest is not None and _osm_forest_rescue_enabled():
-            rescue = _osm_forest.astype(bool) & np.isin(veg_map, OSM_FOREST_RESCUE_CLASSES)
+            _rescue_lut = np.zeros(256, dtype=bool)
+            for _rc in OSM_FOREST_RESCUE_CLASSES:
+                _rescue_lut[_rc & 0xFF] = True
+            rescue = _osm_forest.astype(bool) & _rescue_lut[veg_map.view(np.uint8)]
             if _osm_rescue_rangeland_enabled():
                 range_in = _osm_forest.astype(bool) & (veg_map == SEGFORMER.CLASS_RANGELAND)
                 if range_in.any():
@@ -4121,7 +4092,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
 
         ground_polys = []
         if ground_peaks:
-            clear = _airfield_mask(tile_airports, lat_n, lat_s, lon_w, lon_e, img_h, img_w)
+            clear = _get_airfield_mask(img_h, img_w).copy()
             if blocked is not None:
                 clear |= blocked
             for name in ("water", "managed", "orchard", "farmland"):
@@ -4180,25 +4151,16 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         if not disable_cache:
             _t = time.perf_counter()
             _poly_cached = _load_dds_polygon_cache(_poly_cache_file, _poly_cache_key)
-            timings['poly_cache'] += time.perf_counter() - _t
+            dt['poly_cache'] = dt.get('poly_cache', 0.0) + (time.perf_counter() - _t)
         if _poly_cached is not None:
             p = list(_poly_cached.get('polygons', ()))
-            for veg_type, count in (_poly_cached.get('type_counts', {}) or {}).items():
-                tree_type_counts[veg_type] = tree_type_counts.get(veg_type, 0) + int(count)
-            n_tree += len(p)
-            polygons.extend(p)
-            if disable_cache:
-                _remove_cache_files(_dds_cache_files)
-            continue
+            type_counts_out = dict(_poly_cached.get('type_counts', {}) or {})
+            return p, type_counts_out, bld_used_inc, bld_missing_inc, dt, _dds_cache_files
 
         if not tree_mask.any():
             if not disable_cache:
                 _save_dds_polygon_cache(_poly_cache_file, _poly_cache_key, ground_polys, {})
-            polygons.extend(ground_polys)
-            n_tree += len(ground_polys)
-            if disable_cache:
-                _remove_cache_files(_dds_cache_files)
-            continue
+            return ground_polys, {}, bld_used_inc, bld_missing_inc, dt, _dds_cache_files
 
         kwargs = dict(img_w=img_w, img_h=img_h,
                       lat_n=lat_n, lat_s=lat_s, lon_w=lon_w, lon_e=lon_e,
@@ -4213,7 +4175,10 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         if _spacing_rules_enabled() and forest_spacing is not None:
             # Gaps whose cause is known: excluded ground, land-cover classes
             # that are clearly not tree, and flat canopy on canopy textures.
-            gap_certain = excl_mask.astype(bool) | np.isin(veg_map, GAP_CERTAIN_CLASSES)
+            _gap_lut = np.zeros(256, dtype=bool)
+            for _gc in GAP_CERTAIN_CLASSES:
+                _gap_lut[_gc & 0xFF] = True
+            gap_certain = excl_mask.astype(bool) | _gap_lut[veg_map.view(np.uint8)]
             if lowzoom_tree is not None and canopy_added is None:
                 gap_certain |= ~lowzoom_tree.astype(bool)
             if canopy_inside is not None:
@@ -4245,12 +4210,12 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
             if img is None:
                 _t = time.perf_counter()
                 img = _load_source_image(fname, _source_mode, _orthophoto_dir)
-                timings['dds_load'] += time.perf_counter() - _t
+                dt['dds_load'] = dt.get('dds_load', 0.0) + (time.perf_counter() - _t)
             if img is not None:
                 _t = time.perf_counter()
                 kwargs['density_cover'] = DENSITY.cover_map(
                     img, tree_prob, tree_mask, mpp, not_ground=veg_map == SEGFORMER.CLASS_WATER)
-                timings['density'] += time.perf_counter() - _t
+                dt['density'] = dt.get('density', 0.0) + (time.perf_counter() - _t)
         if _summer_leaves_enabled() and forest_copies is not None:
             kwargs['summer_leaves'] = forest_copies
         if _forest_edges_enabled() and forest_copies is not None:
@@ -4275,7 +4240,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
         if leaf_types is not None:
             _t = time.perf_counter()
             zone = leaf_types.zone_for_texture(lat_n, lat_s, lon_w, lon_e, img_h, img_w)
-            timings['leaf_type'] += time.perf_counter() - _t
+            dt['leaf_type'] = dt.get('leaf_type', 0.0) + (time.perf_counter() - _t)
             _t = time.perf_counter()
             p = []
             for code, for_path in LEAF_TYPE.CODE_PATHS:
@@ -4288,19 +4253,269 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
                         part_kwargs['gap_certain'] = kwargs['gap_certain'] | (
                             (tree_mask > 0) & (zone != code))
                     p.extend(_process_tree_mask(part, **part_kwargs))
-            timings['contours'] += time.perf_counter() - _t
+            dt['contours'] = dt.get('contours', 0.0) + (time.perf_counter() - _t)
         else:
             _t = time.perf_counter()
             p = _process_tree_mask(tree_mask, **kwargs)
-            timings['contours'] += time.perf_counter() - _t
+            dt['contours'] = dt.get('contours', 0.0) + (time.perf_counter() - _t)
         p.extend(ground_polys)
-        n_tree += len(p); polygons.extend(p)
-        for veg_type, count in dds_type_counts.items():
-            tree_type_counts[veg_type] = tree_type_counts.get(veg_type, 0) + int(count)
         if not disable_cache:
             _save_dds_polygon_cache(_poly_cache_file, _poly_cache_key, p, dds_type_counts)
+        return p, dds_type_counts, bld_used_inc, bld_missing_inc, dt, _dds_cache_files
+
+    def _collect_cpu_result(res):
+        nonlocal n_tree, n_bld_excl_used, n_bld_excl_missing, n_done
+        p, dds_type_counts, bld_u, bld_m, dt, cache_files = res
+        n_tree += len(p)
+        polygons.extend(p)
+        for veg_type, count in dds_type_counts.items():
+            tree_type_counts[veg_type] = tree_type_counts.get(veg_type, 0) + int(count)
+        n_bld_excl_used += bld_u
+        n_bld_excl_missing += bld_m
+        for k, v in dt.items():
+            timings[k] = timings.get(k, 0.0) + v
         if disable_cache:
-            _remove_cache_files(_dds_cache_files)
+            _remove_cache_files(cache_files)
+        n_done += 1
+        PROG.emit(ev="items", done=n_done)
+
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    cpu_pool = ThreadPoolExecutor(max_workers=cpu_workers, thread_name_prefix="veg-cpu") if cpu_workers > 1 else None
+    in_flight = deque()
+    try:
+        for idx, fname, m in valid_items:
+            _dds_cache_files = _dds_cache_paths(fname)
+            if disable_cache:
+                # Delete stale per-DDS cache before this DDS starts. Keep the
+                # building placement cache only until we've consumed it below.
+                _pre_dds_cleanup = tuple(
+                    path for path in _dds_cache_files
+                    if not (bld_excl_m > 0 and path.endswith('_bld.pkl'))
+                    and not (reuse_bld_seg and path.endswith(('_veg.npy', '_vegtree.npy', '_vegprob.npy')))
+                )
+                _remove_cache_files(
+                    _pre_dds_cleanup
+                )
+            til_y_top  = int(m.group(1))
+            til_x_left = int(m.group(2))
+            zl         = int(m.group(4))
+            use_lowzoom = _use_texture_tree_check(zl)
+
+            lat_n, lat_s, lon_w, lon_e = dds_bounds(til_y_top, til_x_left, zl)
+
+            infer_factor = _veg_infer_factor(zl)
+            if infer_factor > 1:
+                # Not the building pass's map: never wait for or reuse it.
+                cache_path = os.path.join(
+                    cache_dir, fname.replace('.dds', f'_z{VEG_INFER_MAX_ZL}_veg.npy')
+                )
+                use_bld_seg = False
+            else:
+                cache_path = os.path.join(cache_dir, fname.replace('.dds', '_veg.npy'))
+                use_bld_seg = reuse_bld_seg
+            tree_support_path = SEGFORMER.tree_support_cache_path(cache_path)
+            # ZL18+ keeps its SegFormer support and OSM rescue under the merge.
+            seg_extras = not use_lowzoom or infer_factor > 1
+            want_tree_support = seg_extras and SEGFORMER.tree_support_enabled()
+            tree_support = None
+            tree_prob_path = SEGFORMER.tree_prob_cache_path(cache_path)
+            want_tree_prob = _texture_density_enabled()
+            tree_prob = None
+            img = None
+            veg_map = None
+            mesh_water_mask = None
+            mesh_water_full = False
+            if use_bld_seg:
+                _wait_for_bld_seg(cache_path)
+            if (not disable_cache or use_bld_seg) and os.path.exists(cache_path):
+                _t = time.perf_counter()
+                veg_map = _load_shared_npy(cache_path)
+                timings['cache_load'] += time.perf_counter() - _t
+                img_h, img_w = veg_map.shape[:2]
+                _t = time.perf_counter()
+                mesh_water_mask = _rasterize_mesh_water_mask(
+                    mesh_water_index, lat_n, lat_s, lon_w, lon_e, img_h, img_w
+                )
+                timings['mesh_water'] += time.perf_counter() - _t
+                mesh_water_px = int(np.count_nonzero(mesh_water_mask)) if mesh_water_mask is not None else 0
+                mesh_water_full = mesh_water_px == int(img_h * img_w)
+                if (
+                    not mesh_water_full and
+                    bool(np.all(veg_map == SEGFORMER.CLASS_WATER))
+                ):
+                    veg_map = None
+                    try:
+                        os.remove(cache_path)
+                    except OSError:
+                        pass
+                    verbose_print(f"  [{idx}/{n_files}] {fname}  (stale all-water cache ignored)", flush=True)
+                else:
+                    if want_tree_support and not mesh_water_full:
+                        tree_support = SEGFORMER.load_tree_support(tree_support_path, veg_map.shape)
+                        if tree_support is None:
+                            # Class map cached without its tree-support mask: infer again.
+                            veg_map = None
+                            verbose_print(f"  [{idx}/{n_files}] {fname}  (no tree-support cache; re-inferring)", flush=True)
+                    if veg_map is not None and want_tree_prob and not mesh_water_full:
+                        tree_prob = SEGFORMER.load_tree_prob(tree_prob_path)
+                        if tree_prob is None:
+                            veg_map = None
+                            verbose_print(f"  [{idx}/{n_files}] {fname}  (no P(tree) cache; re-inferring)", flush=True)
+                    if veg_map is not None:
+                        print(f"  [{idx}/{n_files}] {fname}  (cached)", flush=True)
+            if veg_map is None:
+                print(f"  [{idx}/{n_files}] {fname}  (inferring…)", flush=True)
+                _t = time.perf_counter()
+                img = _load_source_image(fname, _source_mode, _orthophoto_dir)
+                if img is None:
+                    if disable_cache:
+                        _remove_cache_files(_dds_cache_files)
+                    n_done += 1
+                    PROG.emit(ev="items", done=n_done)
+                    continue
+                timings['dds_load'] += time.perf_counter() - _t
+                img_h, img_w = img.shape[:2]
+                _t = time.perf_counter()
+                mesh_water_mask = _rasterize_mesh_water_mask(
+                    mesh_water_index, lat_n, lat_s, lon_w, lon_e, img_h, img_w
+                )
+                timings['mesh_water'] += time.perf_counter() - _t
+                mesh_water_full = (
+                    mesh_water_mask is not None and
+                    int(np.count_nonzero(mesh_water_mask)) == int(img_h * img_w)
+                )
+                if mesh_water_full:
+                    veg_map = np.full((img_h, img_w), SEGFORMER.CLASS_WATER, dtype=np.int8)
+                    verbose_print(f"    {fname}: mesh water full; inference skipped", flush=True)
+                else:
+                    if model is None:
+                        model, proc, device = SEGFORMER.load_vegetation_model(device)
+                    _t = time.perf_counter()
+                    if want_tree_prob:
+                        veg_map, tree_support, tree_prob = SEGFORMER.run_inference_downscaled(
+                            model, device, img, proc, tree_support=want_tree_support,
+                            factor=infer_factor, tree_prob=True,
+                        )
+                    elif want_tree_support:
+                        veg_map, tree_support = SEGFORMER.run_inference_downscaled(
+                            model, device, img, proc, tree_support=True,
+                            factor=infer_factor,
+                        )
+                    else:
+                        veg_map = SEGFORMER.run_inference_downscaled(
+                            model, device, img, proc, factor=infer_factor
+                        )
+                    timings['inference'] += time.perf_counter() - _t
+                if not disable_cache and not mesh_water_full:
+                    np.save(cache_path, veg_map)
+                    if tree_support is not None:
+                        SEGFORMER.save_tree_support(tree_support_path, tree_support)
+                    if tree_prob is not None:
+                        SEGFORMER.save_array_atomic(tree_prob_path, tree_prob)
+
+            # ZL18+ textures: canopy height from the ortho, which decides the trees
+            # inside airport boundaries and sizes them everywhere.
+            canopy_maps = None
+            canopy_path = os.path.join(cache_dir, fname.replace('.dds', '_vegcanopy.npy'))
+            if infer_factor > 1 and _canopy_enabled() and not mesh_water_full:
+                if not disable_cache and os.path.exists(canopy_path):
+                    canopy_maps = np.load(canopy_path)
+                    if canopy_maps.ndim != 3 or canopy_maps.shape[0] != 1 + len(CANOPY.LEVELS_M):
+                        canopy_maps = None   # heights-only cache from before the confidence maps
+                if canopy_maps is None:
+                    if not canopy_tried:
+                        canopy_tried = True
+                        canopy_model = CANOPY.CanopyModel.load(CANOPY.default_model_dir(cache_dir))
+                    if canopy_model is not None:
+                        if img is None:
+                            img = _load_source_image(fname, _source_mode, _orthophoto_dir)
+                        if img is not None:
+                            _t = time.perf_counter()
+                            try:
+                                canopy_maps = canopy_model.maps(img, zl)
+                            except Exception as exc:
+                                print(f"    [Canopy] {fname}: failed ({exc}); SegFormer trees "
+                                      f"for the rest of this tile", flush=True)
+                                canopy_model = None
+                            timings['canopy'] += time.perf_counter() - _t
+                            if canopy_maps is not None and not disable_cache:
+                                np.save(canopy_path, canopy_maps)
+                # Relief from real heights (O4_Height_Relief, after the overlays).
+                HRELIEF.save_canopy_sidecar(cache_dir, fname, canopy_maps)
+
+            # Enlarged-image support up to ZL16, unless the texture tree check covers the texture.
+            upscale_trees = None
+            upscale_path = os.path.join(cache_dir, fname.replace('.dds', '_veg2x.npy'))
+            if (not use_lowzoom and zl <= UPSCALE_MAX_ZL and infer_factor == 1 and _upscale_gap_trees_enabled()
+                    and not mesh_water_full):
+                if not disable_cache and os.path.exists(upscale_path):
+                    upscale_trees = SEGFORMER.load_tree_support(upscale_path, veg_map.shape)
+                if upscale_trees is None:
+                    if img is None:
+                        img = _load_source_image(fname, _source_mode, _orthophoto_dir)
+                    if img is not None:
+                        if model is None:
+                            model, proc, device = SEGFORMER.load_vegetation_model(device)
+                        # Skip 2x patches wholly inside already-tree, mesh-water, or
+                        # higher-ZL-covered areas: 2x only ORs into tree_raw and clears
+                        # non-tree excl_raw, so those regions never change the output.
+                        _up_skip = (veg_map == SEGFORMER.CLASS_TREE)
+                        if tree_support is not None:
+                            _up_skip = _up_skip | tree_support
+                        if mesh_water_mask is not None and mesh_water_mask.any():
+                            _up_skip = _up_skip | (mesh_water_mask > 0)
+                        _up_cov = _covered_fracs_by_file.get(fname)
+                        if _up_cov:
+                            for _cx0, _cy0, _cx1, _cy1 in covered_rects_to_px(_up_cov, img_w, img_h):
+                                _up_skip[_cy0:_cy1, _cx0:_cx1] = True
+                        _t = time.perf_counter()
+                        upscale_trees = _upscaled_trees(model, device, img, proc, skip_mask=_up_skip)
+                        timings['inference'] += time.perf_counter() - _t
+                        if upscale_trees.shape != veg_map.shape:
+                            upscale_trees = None
+                        elif not disable_cache:
+                            SEGFORMER.save_tree_support(upscale_path, upscale_trees)
+
+            if disable_cache:
+                veg_cache_stat = None
+            else:
+                try:
+                    _veg_st = os.stat(cache_path)
+                    veg_cache_stat = (_veg_st.st_mtime_ns, _veg_st.st_size)
+                    if tree_support is not None:
+                        _ts_st = os.stat(tree_support_path)
+                        veg_cache_stat += (_ts_st.st_mtime_ns, _ts_st.st_size)
+                    if tree_prob is not None:
+                        _tp_st = os.stat(tree_prob_path)
+                        veg_cache_stat += (_tp_st.st_mtime_ns, _tp_st.st_size)
+                    if canopy_maps is not None:
+                        _cn_st = os.stat(canopy_path)
+                        veg_cache_stat += (_cn_st.st_mtime_ns, _cn_st.st_size)
+                    if upscale_trees is not None:
+                        _up_st = os.stat(upscale_path)
+                        veg_cache_stat += (_up_st.st_mtime_ns, _up_st.st_size)
+                except OSError:
+                    veg_cache_stat = None
+
+            cpu_args = (
+                fname, zl, use_lowzoom, seg_extras, lat_n, lat_s, lon_w, lon_e,
+                img, veg_map, tree_support, tree_prob, canopy_maps, upscale_trees,
+                mesh_water_mask, mesh_water_full, veg_cache_stat, _dds_cache_files,
+            )
+            if cpu_pool is None:
+                _collect_cpu_result(_process_dds_cpu(*cpu_args))
+            else:
+                in_flight.append(cpu_pool.submit(_process_dds_cpu, *cpu_args))
+                # Bound in-flight textures to keep peak RAM proportional to cpu_workers.
+                while len(in_flight) >= cpu_workers:
+                    _collect_cpu_result(in_flight.popleft().result())
+        while in_flight:
+            _collect_cpu_result(in_flight.popleft().result())
+    finally:
+        if cpu_pool is not None:
+            cpu_pool.shutdown(wait=True)
 
     PROG.emit(ev="items", done=n_textures)
     verbose_print(f"Loaded {len(files)} DDS  ({time.time()-t_inf:.1f}s)  "
@@ -4389,7 +4604,7 @@ def run(tex_dir, lat, lon, out_dsf, cache_dir,
     lat_i = int(math.floor(lat)); lon_i = int(math.floor(lon))
 
     _t = time.perf_counter()
-    with open(txt_path, 'w') as f:
+    with open(txt_path, 'w', buffering=1 << 20) as f:
         f.write("PROPERTY sim/planet earth\n")
         f.write("PROPERTY sim/overlay 1\n")
         f.write(f"PROPERTY sim/west  {lon_i}\n")

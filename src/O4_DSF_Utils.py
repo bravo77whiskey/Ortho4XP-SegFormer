@@ -1242,7 +1242,25 @@ def build_dsf(tile, download_queue):
     UI.vprint(
         2, "     Size of GEOD atom : " + str(size_of_geod_atom) + " bytes."
     )
-    f = open(dsf_file_name + ".tmp", "wb")
+    class _HashingWriter:
+        __slots__ = ("_f", "_md5")
+
+        def __init__(self, file_obj):
+            self._f = file_obj
+            self._md5 = hashlib.md5()
+
+        def write(self, data):
+            self._md5.update(data)
+            return self._f.write(data)
+
+        def digest(self):
+            return self._md5.digest()
+
+        def close(self):
+            self._f.close()
+
+    _raw_f = open(dsf_file_name + ".tmp", "wb")
+    f = _HashingWriter(_raw_f)
     f.write(b"XPLNEDSF")
     f.write(struct.pack("<I", 1))
 
@@ -1279,33 +1297,27 @@ def build_dsf(tile, download_queue):
     for k in range(dsf_pool_nbr):
         if dsf_pool_length[k] == 0:
             continue
+        plen = dsf_pool_length[k]
+        pplane = dsf_pool_plane[k]
         f.write(b"LOOP")
-        f.write(
-            struct.pack(
-                "<I",
-                13
-                + dsf_pool_plane[k]
-                + 2 * dsf_pool_plane[k] * dsf_pool_length[k],
-            )
-        )
-        f.write(struct.pack("<I", dsf_pool_length[k]))
-        f.write(struct.pack("<B", dsf_pool_plane[k]))
-        for l in range(dsf_pool_plane[k]):
-            f.write(struct.pack("<B", 0))
-            for m in range(dsf_pool_length[k]):
-                f.write(
-                    struct.pack("<H", dsf_pools[k][dsf_pool_plane[k] * m + l])
-                )
+        f.write(struct.pack("<IIB", 13 + pplane + 2 * pplane * plen, plen, pplane))
+        pool_arr = numpy.frombuffer(dsf_pools[k], dtype=numpy.uint16).reshape(plen, pplane)
+        for l in range(pplane):
+            f.write(b"\x00")
+            f.write(numpy.ascontiguousarray(pool_arr[:, l], dtype="<u2").tobytes())
     for k in range(dsf_pool_nbr):
         if dsf_pool_length[k] == 0:
             continue
+        pplane = dsf_pool_plane[k]
         f.write(b"LACS")
-        f.write(struct.pack("<I", 8 + 8 * dsf_pool_plane[k]))
-        for l in range(2 * dsf_pool_plane[k]):
-            f.write(struct.pack("<f", pool_param[k % pool_nbr][l]))
+        f.write(struct.pack("<I", 8 + 8 * pplane))
+        f.write(
+            numpy.asarray(pool_param[k % pool_nbr][: 2 * pplane], dtype="<f4").tobytes()
+        )
 
     UI.progress_bar(1, 95)
     if UI.red_flag:
+        f.close()
         UI.vprint(1, "DSF construction interrupted.")
         return 0
 
@@ -1320,6 +1332,9 @@ def build_dsf(tile, download_queue):
         if dsf_pool_length[k] != 0:
             dico_new_dsf_pool[k] = new_idx_dsfpool
             new_idx_dsfpool += 1
+    pool_remap_lut = numpy.zeros(max(1, dsf_pool_nbr), dtype="<u2")
+    for old_k, new_k in dico_new_dsf_pool.items():
+        pool_remap_lut[old_k] = new_k
 
     # Commands atom
     # we first compute its size :
@@ -1348,121 +1363,45 @@ def build_dsf(tile, download_queue):
     for terrain_idx in textured_tris:
         if len(textured_tris[terrain_idx]) == 0:
             continue
-        # print("terrain_idx = "+str(terrain_idx))
-        f.write(struct.pack("<B", 4))  # SET DEFINITION 16
-        f.write(struct.pack("<H", terrain_idx))  # TERRAIN INDEX
+        f.write(struct.pack("<BH", 4, terrain_idx))  # SET DEFINITION 16
         flag = (
             1 if terrain_idx not in overlay_terrains else 2
         )  # physical or overlay
         lod = -1 if flag == 1 else tile.overlay_lod
         for idx_dsfpool in textured_tris[terrain_idx]:
+            tris = textured_tris[terrain_idx][idx_dsfpool]
             if idx_dsfpool != "cross-pool":
-                f.write(struct.pack("<B", 1))  # POOL SELECT
                 f.write(
-                    struct.pack("<H", dico_new_dsf_pool[idx_dsfpool])
-                )  # POOL INDEX
-
-                f.write(struct.pack("<B", 18))  # TERRAIN PATCH FLAGS AND LOD
-                f.write(struct.pack("<B", flag))  # FLAG
-                f.write(struct.pack("<f", 0))  # NEAR LOD
-                f.write(struct.pack("<f", lod))  # FAR LOD
-
-                blocks = floor(
-                    len(textured_tris[terrain_idx][idx_dsfpool]) / 255
+                    struct.pack(
+                        "<BHBbff",
+                        1, dico_new_dsf_pool[idx_dsfpool],
+                        18, flag, 0.0, lod,
+                    )
                 )
-                for j in range(blocks):
-                    f.write(struct.pack("<B", 23))  # PATCH TRIANGLE
-                    f.write(struct.pack("<B", 255))  # COORDINATE COUNT
-
-                    for k in range(255):
-                        f.write(
-                            struct.pack(
-                                "<H",
-                                textured_tris[terrain_idx][idx_dsfpool][
-                                    255 * j + k
-                                ],
-                            )
-                        )  # COORDINATE IDX
-                remaining_tri_p = (
-                    len(textured_tris[terrain_idx][idx_dsfpool]) % 255
-                )
-                if remaining_tri_p != 0:
-                    f.write(struct.pack("<B", 23))  # PATCH TRIANGLE
-                    f.write(
-                        struct.pack("<B", remaining_tri_p)
-                    )  # COORDINATE COUNT
-                    for k in range(remaining_tri_p):
-                        f.write(
-                            struct.pack(
-                                "<H",
-                                textured_tris[terrain_idx][idx_dsfpool][
-                                    255 * blocks + k
-                                ],
-                            )
-                        )  # COORDINATE IDX
+                tris_arr = numpy.asarray(tris, dtype="<u2")
+                n_pts = len(tris_arr)
+                for start in range(0, n_pts, 255):
+                    chunk = tris_arr[start : start + 255]
+                    f.write(struct.pack("<BB", 23, len(chunk)))
+                    f.write(chunk.tobytes())
             else:  # idx_dsfpool == 'cross-pool'
-                pool_idx_init = textured_tris[terrain_idx][idx_dsfpool][0]
-                f.write(struct.pack("<B", 1))  # POOL SELECT
+                pool_idx_init = tris[0]
                 f.write(
-                    struct.pack("<H", dico_new_dsf_pool[pool_idx_init])
-                )  # POOL INDEX
-                f.write(struct.pack("<B", 18))  # TERRAIN PATCH FLAGS AND LOD
-                f.write(struct.pack("<B", flag))  # FLAG
-                f.write(struct.pack("<f", 0))  # NEAR LOD
-                f.write(struct.pack("<f", lod))  # FAR LOD
-
-                blocks = floor(
-                    len(textured_tris[terrain_idx][idx_dsfpool]) / 510
+                    struct.pack(
+                        "<BHBbff",
+                        1, dico_new_dsf_pool[pool_idx_init],
+                        18, flag, 0.0, lod,
+                    )
                 )
-                for j in range(blocks):
-                    f.write(struct.pack("<B", 24))  # PATCH TRIANGLE CROSS-POOL
-                    f.write(struct.pack("<B", 255))  # COORDINATE COUNT
-                    for k in range(255):
-                        f.write(
-                            struct.pack(
-                                "<H",
-                                dico_new_dsf_pool[
-                                    textured_tris[terrain_idx][idx_dsfpool][
-                                        510 * j + 2 * k
-                                    ]
-                                ],
-                            )
-                        )  # POOL IDX
-                        f.write(
-                            struct.pack(
-                                "<H",
-                                textured_tris[terrain_idx][idx_dsfpool][
-                                    510 * j + 2 * k + 1
-                                ],
-                            )
-                        )  # POS_IN_POOL IDX
-                remaining_tri_p = int(
-                    (len(textured_tris[terrain_idx][idx_dsfpool]) % 510) / 2
-                )
-                if remaining_tri_p != 0:
-                    f.write(struct.pack("<B", 24))  # PATCH TRIANGLE CROSS-POOL
-                    f.write(
-                        struct.pack("<B", remaining_tri_p)
-                    )  # COORDINATE COUNT
-                    for k in range(remaining_tri_p):
-                        f.write(
-                            struct.pack(
-                                "<H",
-                                dico_new_dsf_pool[
-                                    textured_tris[terrain_idx][idx_dsfpool][
-                                        510 * blocks + 2 * k
-                                    ]
-                                ],
-                            )
-                        )  # POOL IDX
-                        f.write(
-                            struct.pack(
-                                "<H",
-                                textured_tris[terrain_idx][idx_dsfpool][
-                                    510 * blocks + 2 * k + 1
-                                ],
-                            )
-                        )  # POS_IN_PO0L IDX
+                pairs = numpy.asarray(tris, dtype=numpy.int64).reshape(-1, 2)
+                packed = numpy.empty((len(pairs), 2), dtype="<u2")
+                packed[:, 0] = pool_remap_lut[pairs[:, 0]]
+                packed[:, 1] = pairs[:, 1]
+                n_pairs = len(packed)
+                for start in range(0, n_pairs, 255):
+                    chunk = packed[start : start + 255]
+                    f.write(struct.pack("<BB", 24, len(chunk)))
+                    f.write(chunk.tobytes())
 
     # DEMS atom
     if bDEMS != b"":
@@ -1472,19 +1411,12 @@ def build_dsf(tile, download_queue):
 
     UI.progress_bar(1, 98)
     if UI.red_flag:
+        f.close()
         UI.vprint(1, "DSF construction interrupted.")
         return 0
 
-    f.close()
-
-    f = open(dsf_file_name + ".tmp", "rb")
-    data = f.read()
-    m = hashlib.md5()
-    m.update(data)
-    md5sum = m.digest()
-    f.close()
-    f = open(dsf_file_name + ".tmp", "ab")
-    f.write(md5sum)
+    md5sum = f.digest()
+    _raw_f.write(md5sum)
     f.close()
     
     UI.progress_bar(1, 100)

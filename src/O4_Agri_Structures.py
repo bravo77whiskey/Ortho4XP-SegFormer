@@ -183,14 +183,30 @@ def _obb_patch(image, points, min_short_px=0.0, shift=0, min_long_px=0.0):
         x0, x1 = x0 - grow, x1 + grow
     w = max(2, int(round(x1 - x0)))
     h = max(2, int(round(y1 - y0)))
-    src = np.float32([
-        pts[0] + ux * x0 + uy * y0,
-        pts[0] + ux * x1 + uy * y0,
-        pts[0] + ux * x0 + uy * y1,
-    ])
+    c00 = pts[0] + ux * x0 + uy * y0
+    c10 = pts[0] + ux * x1 + uy * y0
+    c01 = pts[0] + ux * x0 + uy * y1
+    c11 = pts[0] + ux * x1 + uy * y1
+    # Crop to the tight source ROI (+2 px margin) before warpAffine when the
+    # sampling box lies inside the image: avoids warping a 4096x4096 texture
+    # when only a small building patch is sampled.
+    ih, iw = image.shape[:2]
+    all_x = (c00[0], c10[0], c01[0], c11[0])
+    all_y = (c00[1], c10[1], c01[1], c11[1])
+    rx0 = int(math.floor(min(all_x))) - 2
+    ry0 = int(math.floor(min(all_y))) - 2
+    rx1 = int(math.ceil(max(all_x))) + 3
+    ry1 = int(math.ceil(max(all_y))) + 3
+    if rx0 >= 0 and ry0 >= 0 and rx1 <= iw and ry1 <= ih:
+        roi = image[ry0:ry1, rx0:rx1]
+        offset = np.float32([rx0, ry0])
+        src = np.float32([c00, c10, c01]) - offset
+    else:
+        roi = image
+        src = np.float32([c00, c10, c01])
     dst = np.float32([[0, 0], [w, 0], [0, h]])
     m = cv2.getAffineTransform(src, dst)
-    return cv2.warpAffine(image, m, (w, h), flags=cv2.INTER_LINEAR,
+    return cv2.warpAffine(roi, m, (w, h), flags=cv2.INTER_LINEAR,
                           borderMode=cv2.BORDER_REFLECT)
 
 
@@ -404,12 +420,17 @@ def _ridge_score(detection, ctx, image_fn, m_per_px, countryside):
     tunnel = ctx["aspect"] >= RIDGE_TUNNEL_MIN_ASPECT
     if ctx["area"] < (RIDGE_FIELD_MIN_M2 if tunnel else RIDGE_MIN_M2):
         return 0.0
+    fine = float(m_per_px) <= RIDGE_FINE_MAX_MPP
+    # At coarse zoom (m_per_px > RIDGE_FINE_MAX_MPP), RIDGE_SURE_SCORE never
+    # bypasses the countryside check, so check it first in O(1) before warping.
+    if not fine and not countryside(*_centre_px(detection)):
+        return 0.0
     image = image_fn()
     if image is None or not is_film_coloured(image, ctx):
         return 0.0
     pts = detection["points"]
     score = ridge_pattern(image, pts, m_per_px)
-    if width_m < RIDGE_CONTEXT_M and float(m_per_px) <= RIDGE_FINE_MAX_MPP:
+    if width_m < RIDGE_CONTEXT_M and fine:
         # too narrow to hold four ridges: judge it by the block around it,
         # with the box in the middle or at either edge of the block
         if tunnel:
@@ -422,9 +443,9 @@ def _ridge_score(detection, ctx, image_fn, m_per_px, countryside):
                 image, pts, m_per_px, across_m=RIDGE_CONTEXT_M, square=True))
     if score < RIDGE_FIELD_SCORE:
         return 0.0
-    if score >= RIDGE_SURE_SCORE and float(m_per_px) <= RIDGE_FINE_MAX_MPP:
+    if score >= RIDGE_SURE_SCORE and fine:
         return score
-    if not countryside(*_centre_px(detection)):
+    if fine and not countryside(*_centre_px(detection)):
         return 0.0
     return score
 
@@ -433,6 +454,31 @@ def _aspect(detection):
     length = float(detection.get("length_m") or 0.0)
     width = float(detection.get("width_m") or 0.0)
     return length / width if width > 0.0 else 1.0
+
+
+def _interior_context(detection, shape):
+    """Lightweight window + interior mask without ring dilation."""
+    pts = np.asarray(detection.get("points", ()), dtype=np.float32)
+    if pts.shape != (4, 2):
+        return None
+    h, w = shape[:2]
+    x0 = max(0, int(math.floor(float(pts[:, 0].min()))))
+    y0 = max(0, int(math.floor(float(pts[:, 1].min()))))
+    x1 = min(w, int(math.ceil(float(pts[:, 0].max()))) + 1)
+    y1 = min(h, int(math.ceil(float(pts[:, 1].max()))) + 1)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return None
+    inside = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+    cv2.fillPoly(inside, [np.round(pts - (x0, y0)).astype(np.int32)], 1)
+    inside = inside.astype(bool)
+    if not inside.any():
+        return None
+    return {
+        "window": (x0, y0, x1, y1),
+        "inside": inside,
+        "area": float(detection.get("area_m2") or 0.0),
+        "aspect": _aspect(detection),
+    }
 
 
 def _features(detection, veg_map, m_per_px):
@@ -980,7 +1026,10 @@ def greenhouse_fields(greenhouses, buildings, veg_map, image, m_per_px,
                 cv2.fillPoly(rowlike, poly, 1)
     # car parks and yards are grey too: film ground is never road, water,
     # trees or developed land
-    ground_ok = ~np.isin(veg_map, (CLASS_ROAD, CLASS_WATER, CLASS_TREE, CLASS_DEVELOPED))
+    _ground_lut = np.ones(256, dtype=bool)
+    for _c in (CLASS_ROAD, CLASS_WATER, CLASS_TREE, CLASS_DEVELOPED):
+        _ground_lut[_c & 0xFF] = False
+    ground_ok = _ground_lut[veg_map.view(np.uint8)]
     cand = (film & ground_ok & (bld == 0)).astype(np.uint8)
     grow = cand | rowlike
     mapped = None
@@ -1014,7 +1063,7 @@ def greenhouse_fields(greenhouses, buildings, veg_map, image, m_per_px,
     kept, converted = [], []
     asked = []
     for det in buildings:
-        ctx = _features(det, field, mpp)
+        ctx = _interior_context(det, field.shape)
         if ctx is None:
             kept.append(det)
             continue

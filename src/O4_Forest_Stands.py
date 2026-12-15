@@ -129,16 +129,16 @@ def _watershed_labels(shape, spacing_px, rng, tops, measured, canopy, px_m):
 def _split_disconnected(lab, on):
     """Pieces of one stand cut apart by open ground are stands of their own."""
     n, cc = cv2.connectedComponents(on.astype(np.uint8), connectivity=8)
-    out = np.zeros(lab.shape, np.int64)
+    out = np.zeros(lab.shape, np.int32)
     if n <= 1:
-        return out
+        return out, cc
     key = cc.astype(np.int64) * (int(lab.max()) + 2) + lab
     _u, inv = np.unique(key[on], return_inverse=True)
-    out[on] = inv.ravel() + 1
-    return out
+    out[on] = (inv.ravel() + 1).astype(np.int32)
+    return out, cc
 
 
-def _absorb_small(lab, on, min_px):
+def _absorb_small(lab, on, min_px, cc=None):
     """Stand pieces under min_px join the stand next to them (the nearest
     pixel of a bigger stand); a canopy patch too small for any stand stays one."""
     n = int(lab.max()) + 1
@@ -152,14 +152,14 @@ def _absorb_small(lab, on, min_px):
         return lab
     _d, near = cv2.distanceTransformWithLabels((~keep).astype(np.uint8), cv2.DIST_L2, 3,
                                                labelType=cv2.DIST_LABEL_PIXEL)
-    ys, xs = np.nonzero(keep)
-    lut = np.zeros(int(near.max()) + 1, np.int64)
-    lut[near[ys, xs]] = lab[ys, xs]
+    # DIST_LABEL_PIXEL assigns 1..K to the zero-pixels of (~keep) in row-major order.
+    keep_labs = lab[keep]
     out = lab.copy()
     sel = on & small[lab]
-    out[sel] = lut[near[sel]]
+    out[sel] = keep_labs[near[sel] - 1]
     # A canopy patch with no big stand of its own keeps its own label.
-    _n, cc = cv2.connectedComponents(on.astype(np.uint8), connectivity=8)
+    if cc is None:
+        _n, cc = cv2.connectedComponents(on.astype(np.uint8), connectivity=8)
     has_keep = np.zeros(int(cc.max()) + 1, bool)
     has_keep[cc[keep]] = True
     alone = sel & ~has_keep[cc]
@@ -177,9 +177,9 @@ def stand_labels(tops, canopy, measured, m_per_px, stand_m=STAND_M, shape="water
         lab = _warped_labels(canopy.shape, spacing, rng)
     else:
         lab = _watershed_labels(canopy.shape, spacing, rng, tops, measured, canopy, m_per_px)
-    lab = _split_disconnected(lab, canopy)
+    lab, cc = _split_disconnected(lab, canopy)
     if min_frac > 0:
-        lab = _absorb_small(lab, canopy, min_frac * spacing * spacing)
+        lab = _absorb_small(lab, canopy, min_frac * spacing * spacing, cc=cc)
     return lab
 
 
@@ -189,7 +189,7 @@ def _medians(lab, values, sel, n):
     labs = lab[sel]
     if not labs.size:
         return out
-    order = np.argsort(labs, kind="stable")
+    order = np.argsort(labs)
     labs = labs[order]
     vals = values[sel][order]
     idx = np.arange(n)
@@ -225,15 +225,12 @@ def stand_height_map(tops, canopy, measured, m_per_px, min_share, stand_m=STAND_
     meas_s &= canopy_s
     lab_s = stand_labels(tops_s, canopy_s, meas_s, px_m, stand_m, shape, seed)
     # Labels back on the mask's grid; mask pixels the small grid missed take the nearest stand.
-    lab = cv2.resize(lab_s.astype(np.float32), (w, h), interpolation=cv2.INTER_NEAREST).astype(np.int64)
+    lab = cv2.resize(lab_s.astype(np.float32), (w, h), interpolation=cv2.INTER_NEAREST).astype(np.int32)
     gap = canopy & (lab == 0)
     if gap.any() and (lab > 0).any():
         _d, near = cv2.distanceTransformWithLabels((lab == 0).astype(np.uint8), cv2.DIST_L2, 3,
                                                    labelType=cv2.DIST_LABEL_PIXEL)
-        ys, xs = np.nonzero(lab > 0)
-        lut = np.zeros(int(near.max()) + 1, np.int64)
-        lut[near[ys, xs]] = lab[ys, xs]
-        lab[gap] = lut[near[gap]]
+        lab[gap] = lab[lab > 0][near[gap] - 1]
     lab[~canopy] = 0
     n = int(lab.max()) + 1
     on = canopy & (lab > 0)

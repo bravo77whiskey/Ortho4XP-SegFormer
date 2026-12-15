@@ -11,6 +11,7 @@ level — importing them at module load time would fail in the frozen exe before
 .venv has been set up.
 """
 
+import contextlib
 import json
 import math
 import os
@@ -700,10 +701,23 @@ def _scenery_paths():
     return _app_setting("custom_scenery_dir")
 
 
+_deps_ready_venv = None
+
+
 def _deps_ready():
-    """Return True if all required packages are importable from the .venv Python."""
+    """Return True if all required packages are importable from the .venv Python.
+
+    Cached per venv interpreter path once verified in this process so batch
+    builds do not spawn a full torch/transformers/ultralytics import probe
+    three times per tile.
+    """
+    global _deps_ready_venv
     if not _venv_exists():
+        _deps_ready_venv = None
         return False
+    py = os.path.normcase(os.path.abspath(_venv_python()))
+    if _deps_ready_venv == py:
+        return True
     try:
         ret = subprocess.call(
             [_venv_python(), '-c', 'import torch, cv2, numpy, PIL, shapely, transformers, ultralytics'],
@@ -711,7 +725,10 @@ def _deps_ready():
             stderr=subprocess.DEVNULL,
             **_no_window(),
         )
-        return ret == 0
+        if ret == 0:
+            _deps_ready_venv = py
+            return True
+        return False
     except Exception:
         return False
 
@@ -1087,13 +1104,14 @@ def _grass_cache_cleanup(cache_dir):
                                'working files')
 
 
-def process_grass_tile(lat, lon, build_dir):
+def process_grass_tile(lat, lon, build_dir, reuse_cache=None):
     """Grass around the tile's airports (O4_Grass_Overlay), a step of its own.
 
     It takes the vegetation overlay's cached SegFormer class maps of the
-    textures it needs when they are there (vegetation cache on), and infers
-    the rest itself. Writes, or removes, the tile's DSF in
-    yOrtho4XP_Grass_Overlays. Raises when it fails; True when it is done.
+    textures it needs when they are there (vegetation cache on, or handed off
+    within the same tile build via ``reuse_cache=True``), and infers the rest
+    itself. Writes, or removes, the tile's DSF in yOrtho4XP_Grass_Overlays.
+    Raises when it fails; True when it is done.
     """
     print(f"[Grass] Starting for tile +{lat:02d}+{lon:03d} …", flush=True)
     tex_dir   = os.path.join(build_dir, 'textures')
@@ -1110,6 +1128,10 @@ def process_grass_tile(lat, lon, build_dir):
     out_dsf = _dsf_output_path(lat, lon, 'yOrtho4XP_Grass_Overlays')
     custom_scenery_dir = _scenery_paths()
     remote_host = _resolve_remote_host()
+    effective_reuse = (
+        (not veg_disable_cache or _tile_cleanup_deferred(lat, lon))
+        if reuse_cache is None else bool(reuse_cache)
+    )
     code = (
         f"import O4_Landcover_Inference as SEG\n"
         f"SEG.segformer_patch_size = {segformer_patch_size!r}\n"
@@ -1134,7 +1156,7 @@ def process_grass_tile(lat, lon, build_dir):
         f"varied_tufts={bool(grass_varied_tufts)!r}, "
         f"two_sided_blades={bool(grass_two_sided_blades)!r}, "
         f"wild_plants={bool(grass_wild_plants)!r}),\n"
-        f"    reuse_cache        = {not veg_disable_cache!r},\n"
+        f"    reuse_cache        = {effective_reuse!r},\n"
         f")\n"
     )
     try:
@@ -1351,39 +1373,91 @@ def _relief_step(lat, lon, build_dir, cache_dir, errors):
         print(f"[Relief] {exc}; material maps left as they are.", flush=True)
 
 
-def process_overlays_tile(lat, lon, build_dir, do_bld=True, do_veg=True):
+_deferred_cleanup_local = threading.local()
+
+
+def _tile_cleanup_deferred(lat, lon):
+    active = getattr(_deferred_cleanup_local, "tile", None)
+    return active == (int(lat), int(lon))
+
+
+@contextlib.contextmanager
+def defer_tile_cache_cleanup(lat, lon, *, do_bld=True, do_veg=True):
+    """Keep shared sidecars and SegFormer class maps across bld/veg -> grass for one tile."""
+    prev = getattr(_deferred_cleanup_local, "tile", None)
+    _deferred_cleanup_local.tile = (int(lat), int(lon))
+    try:
+        yield
+    finally:
+        _deferred_cleanup_local.tile = prev
+        if do_bld or do_veg:
+            cleanup_tile_overlay_cache(lat, lon, do_bld=do_bld, do_veg=do_veg)
+
+
+def cleanup_tile_overlay_cache(lat, lon, *, do_bld=True, do_veg=True):
+    """Run deferred overlay cache cleanup after all tile overlay steps (including grass)."""
+    cache_dir = _overlay_cache_dir(lat, lon)
+    if do_veg:
+        _veg_cache_cleanup(cache_dir)
+    if do_bld:
+        _bld_cache_cleanup(cache_dir)
+    if do_bld and do_veg and bld_disable_cache and veg_disable_cache:
+        import glob
+        for pattern in ('*_veg.npy', '*_vegtree.npy', '*_vegprob.npy', '*_bldseg.skip'):
+            for path in glob.glob(os.path.join(cache_dir, pattern)):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+    _cleanup_empty_dirs(cache_dir)
+
+
+def process_overlays_tile(lat, lon, build_dir, do_bld=True, do_veg=True,
+                          keep_cache_for_grass=False):
     """Building and vegetation overlays for one tile, then relief from real
     heights in the material maps (_relief_step).
 
     Apply both overlays' tile settings first. When both are wanted they run
     side by side (see overlays_run_together), otherwise one after the other.
+    Shared sidecar caches (parsed OSM, DSF disassembly/parse, mesh water) are
+    kept across the tile's steps instead of deleted between building and
+    vegetation; when ``keep_cache_for_grass`` is True, cleanup is deferred so
+    the immediately following grass step can also reuse those sidecars and
+    SegFormer class maps (call :func:`cleanup_tile_overlay_cache` afterwards).
     Returns {"bld": exception or None, "veg": exception or None} for the
     overlays that ran.
     """
     errors = {}
+    cache_dir = _overlay_cache_dir(lat, lon)
+    keep_for_grass = bool(keep_cache_for_grass or _tile_cleanup_deferred(lat, lon))
     if not (do_bld and do_veg and overlays_run_together()):
         try:
+            # Defer cleanup until both overlays (and optionally grass) finish so
+            # veg does not rebuild DSF disassembly, OSM parse, and mesh water
+            # that bld just produced for the same tile.
+            defer_step_cleanup = (do_bld and do_veg) or keep_for_grass
             for key, wanted, step in (("bld", do_bld, process_bld_tile), ("veg", do_veg, process_veg_tile)):
                 if not wanted:
                     continue
                 try:
                     with PROG.step(lat, lon, f"{key}_overlay"):
-                        step(lat, lon, build_dir)
+                        step(lat, lon, build_dir, cleanup_cache=not defer_step_cleanup)
                     errors[key] = None
                 except Exception as exc:
                     errors[key] = exc
                 if _red_flag_set():
                     break
-            _relief_step(lat, lon, build_dir, _overlay_cache_dir(lat, lon), errors)
+            _relief_step(lat, lon, build_dir, cache_dir, errors)
         finally:
-            _clear_relief_sidecars(_overlay_cache_dir(lat, lon))
+            _clear_relief_sidecars(cache_dir)
+            if defer_step_cleanup and not keep_for_grass:
+                cleanup_tile_overlay_cache(lat, lon, do_bld=do_bld, do_veg=do_veg)
         return errors
 
     import glob
     import shutil
     import tempfile
 
-    cache_dir = _overlay_cache_dir(lat, lon)
     os.makedirs(cache_dir, exist_ok=True)
     seg_patterns = ('*_veg.npy', '*_vegtree.npy', '*_vegprob.npy', '*_bldseg.skip')
 
@@ -1403,7 +1477,7 @@ def process_overlays_tile(lat, lon, build_dir, do_bld=True, do_veg=True):
     # Both overlays share the tile cache folder, so neither cleans it up while
     # the other may still be running: the first to finish would delete the
     # other's files (the grass class maps, and with them all of a tile's grass).
-    # Both cleanups run here once both are done.
+    # Both cleanups run here once both are done (or after grass when deferred).
     def _bld():
         try:
             with PROG.step(lat, lon, "bld_overlay"):
@@ -1430,11 +1504,12 @@ def process_overlays_tile(lat, lon, build_dir, do_bld=True, do_veg=True):
             _relief_step(lat, lon, build_dir, cache_dir, errors)
         finally:
             _clear_relief_sidecars(cache_dir)
-        _veg_cache_cleanup(cache_dir)
-        _bld_cache_cleanup(cache_dir)
-        _clear_class_maps()
+        if not keep_for_grass:
+            _veg_cache_cleanup(cache_dir)
+            _bld_cache_cleanup(cache_dir)
+            _clear_class_maps()
+            _cleanup_empty_dirs(cache_dir)
         shutil.rmtree(flag_dir, ignore_errors=True)
-        _cleanup_empty_dirs(cache_dir)
     return errors
 
 
