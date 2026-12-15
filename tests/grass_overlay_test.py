@@ -402,6 +402,57 @@ class ForestFileTest(unittest.TestCase):
         # One colour: no column of the texture strays from the rest.
         cols = a.mean(0).mean(1)
         self.assertLess(np.abs(cols - cols.mean()).max(), 12)
+        # A fine vein on each side of the fold, visible across the near blade.
+        profile = a[20:44].mean(axis=(0, 2))
+        for side in (profile[2:half], profile[half:-2]):
+            self.assertTrue(np.any((side[1:-1] > side[:-2]) & (side[1:-1] > side[2:])))
+
+    def test_distant_mesh_samples_only_ground_colour(self):
+        from PIL import Image
+        colour = (55, -20, 30)
+        with tempfile.TemporaryDirectory() as tmp:
+            forest = Path(tmp) / "c00.for"
+            texture = Path(tmp) / "c00.png"
+            for varied in (True, False):
+                with self.subTest(varied=varied):
+                    GRASS.write_for(forest, texture.name, 0, GRASS.Geometry(varied=varied))
+                    GRASS.build_texture(colour, texture, varied=varied)
+                    near, far = set(), set()
+                    for line in forest.read_text().splitlines():
+                        fields = line.split("\t")
+                        if fields[0] == "MESH":
+                            span = tuple(map(float, fields[2:4]))
+                        elif fields[0] == "VERTEX":
+                            uv = tuple(map(float, fields[3].split()))
+                            if span == (0, 110):
+                                near.add(uv)
+                            elif span == (110, 220):
+                                far.add(uv)
+                    self.assertGreater(len(near), 1)
+                    self.assertEqual(far, {(0.5, 0.5)})
+                    # All four texels in the bilinear footprint must be neutral.
+                    with Image.open(texture) as img:
+                        x, y = img.width // 2, img.height // 2
+                        patch = np.asarray(img)[y-1:y+1, x-1:x+1]
+                        self.assertTrue(np.all(patch == GRASS.lab2rgb(colour)[0]))
+
+    def test_blade_root_shade_preserves_distant_colour(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "c00.png")
+            for varied in (True, False):
+                for colour in ((55, -20, 30), (72, 3, 36), (32, -9, 12)):
+                    with self.subTest(varied=varied, colour=colour):
+                        GRASS.build_texture(colour, path, varied=varied)
+                        with Image.open(path) as img:
+                            self.assertEqual((img.mode, img.size), ("RGB", (16, 64)))
+                            # Coarsest mip should still match the ortho palette.
+                            avg = img.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))
+                            np.testing.assert_allclose(avg, GRASS.lab2rgb(colour)[0], atol=2)
+                            # Exclude the UV margins. The base emerges from shade
+                            # faster than the middle brightens towards the tip.
+                            rows = np.asarray(img)[2:-2, 2:-2].mean(axis=(1, 2))
+                            self.assertGreater(rows[-13] - rows[-1], 2 * (rows[23] - rows[35]))
 
 
 class FullTileTest(unittest.TestCase):
