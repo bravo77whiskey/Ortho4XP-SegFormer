@@ -232,6 +232,11 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
 
     def sync_rows(self):
         """One table row per code in the entry, in the order typed."""
+        # A plain preset and its imagery variants can have identical steps.
+        # Preserve the actual choice when typing another airport.
+        for icao, button in self.preset_buttons.items():
+            if icao is not None:
+                self.row(icao)["preset"] = button.cget("text")
         for widget in self.row_widgets:
             widget.destroy()
         self.row_widgets = []
@@ -254,7 +259,9 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
             year.grid(row=index, column=1, sticky=W)
             provider = self.provider_combo(settings["provider"])
             provider.grid(row=index, column=2, sticky=W, padx=(0, 6))
+            provider.bind("<<ComboboxSelected>>", lambda _e: self.refresh_preset_labels())
             preset = self.preset_button(icao)
+            preset.configure(text=settings.get("preset", self.preset_buttons[None].cget("text")))
             preset.grid(row=index, column=3, padx=(0, 6))
             self.preset_buttons[icao] = preset
             self.row_widgets += [label, year, provider, preset]
@@ -278,6 +285,7 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
     def set_all_providers(self):
         for icao in self.codes():
             self.row(icao)["provider"].set(self.all_provider.get())
+        self.refresh_preset_labels()
 
     def set_all_steps(self, step):
         for icao in self.codes():
@@ -285,7 +293,7 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
         self.refresh_preset_labels()
 
     def preset_button(self, icao):
-        button = ttk.Menubutton(self.table, width=19, style="O4.TMenubutton")
+        button = ttk.Menubutton(self.table, width=32, style="O4.TMenubutton")
         menu = tk.Menu(button, tearoff=False, **THEME.menu_options())
         delete = tk.Menu(menu, tearoff=False, **THEME.menu_options())
         menu.configure(postcommand=lambda: self.populate_presets(menu, delete, icao))
@@ -296,12 +304,18 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
         """Build the menu on opening so every row sees new presets immediately."""
         menu.delete(0, END)
         delete.delete(0, END)
-        for group in (PRESETS.BUILTINS, self.custom_presets):
+        for group in PRESETS.menu_groups(self.custom_presets):
             for name in group:
                 menu.add_command(label=name, command=lambda n=name: self.apply_preset(icao, n))
             if group:
                 menu.add_separator()
         menu.add_command(label="Save as preset…", command=lambda: self.save_preset(icao))
+        provider = self.provider_var(icao).get()
+        if provider in self.providers:
+            menu.add_command(
+                label=f"Save with {provider} imagery…",
+                command=lambda: self.save_preset(icao, provider),
+            )
         if self.custom_presets:
             for name in self.custom_presets:
                 delete.add_command(label=name, command=lambda n=name: self.delete_preset(n))
@@ -310,27 +324,44 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
     def step_vars(self, icao):
         return self.all_steps if icao is None else self.row(icao)["steps"]
 
+    def provider_var(self, icao):
+        return self.all_provider if icao is None else self.row(icao)["provider"]
+
     def refresh_preset_labels(self):
-        presets = PRESETS.BUILTINS | self.custom_presets
+        # Prefer a matching provider over a steps-only match, but keep an
+        # explicitly chosen neutral preset as long as its steps still match.
+        matches = {}
+        for name, preset in (PRESETS.BUILTINS | self.custom_presets).items():
+            steps, provider = PRESETS.unpack(preset)
+            matches.setdefault((frozenset(steps), provider), []).append(name)
         for icao, button in self.preset_buttons.items():
-            checked = {s for s, var in self.step_vars(icao).items() if var.get()}
+            checked = frozenset(s for s, var in self.step_vars(icao).items() if var.get())
+            provider = self.provider_var(icao).get()
+            names = matches.get((checked, provider), []) + matches.get((checked, None), [])
             current = button.cget("text")
-            if current in presets and checked == set(presets[current]):
-                continue
-            match = next((n for n, steps in presets.items() if checked == set(steps)), "Custom")
-            button.configure(text=match)
+            if current not in names:
+                button.configure(text=names[0] if names else "Custom")
 
     def apply_preset(self, icao, name):
-        steps = (PRESETS.BUILTINS | self.custom_presets)[name]
+        steps, provider = PRESETS.unpack((PRESETS.BUILTINS | self.custom_presets)[name])
+        if provider is not None and provider not in self.providers:
+            messagebox.showwarning(
+                "Step presets", f'Imagery provider "{provider}" is unavailable.', parent=self
+            )
+            return
         targets = self.preset_buttons if icao is None else [icao]
         for target in targets:
+            if provider is not None:
+                self.provider_var(target).set(provider)
             for step, var in self.step_vars(target).items():
                 var.set(step in steps)
             self.preset_buttons[target].configure(text=name)
+        PRESETS.update_usage(name)
 
-    def save_preset(self, icao):
+    def save_preset(self, icao, provider=None):
+        contents = f"steps and {provider} imagery" if provider else "steps only"
         name = simpledialog.askstring(
-            "Save step preset", f"Name for the steps in the {icao or 'All'} row:", parent=self
+            "Save step preset", f"Preset name for {icao or 'All'} ({contents}):", parent=self
         )
         if name is None:
             return
@@ -343,20 +374,22 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
         for existing in self.custom_presets:
             if existing.casefold() == name.casefold():
                 if not messagebox.askyesno(
-                    "Step presets", f'Replace preset "{existing}"?', parent=self
+                    "Step presets", f'Replace preset "{existing}" with {contents}?', parent=self
                 ):
                     return
                 name = existing
                 break
         steps = [s for s, var in self.step_vars(icao).items() if var.get()]
-        if self.store_presets(self.custom_presets | {name: steps}):
+        preset = {"steps": steps, "provider": provider} if provider else steps
+        if self.store_presets(self.custom_presets | {name: preset}):
             self.preset_buttons[icao].configure(text=name)
 
     def delete_preset(self, name):
         if messagebox.askyesno("Step presets", f'Delete preset "{name}"?', parent=self):
             remaining = self.custom_presets.copy()
             del remaining[name]
-            self.store_presets(remaining)
+            if self.store_presets(remaining):
+                PRESETS.update_usage(name, deleted=True)
 
     def store_presets(self, presets):
         try:

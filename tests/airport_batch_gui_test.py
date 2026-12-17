@@ -189,6 +189,20 @@ class AirportPresetTest(unittest.TestCase):
         for selected in presets.values():
             self.assertTrue(set(selected) <= set(STEPS))
 
+    def test_usage_is_optional_and_ties_keep_the_original_order(self):
+        presets = GUI.PRESETS
+        custom = {"Z": ["osm"], "A": ["mask"]}
+        for invalid in ("{", "[]", '{"Z":true,"A":-1,"Base tile":"10"}'):
+            presets.usage_path().write_text(invalid)
+            self.assertEqual(presets.menu_groups(custom), ([], list(presets.BUILTINS), ["Z", "A"]))
+        for name in ("A", "Z", "Base tile", "A"):
+            presets.update_usage(name)
+        used, builtins, unused = presets.menu_groups(custom)
+        self.assertEqual(used, ["A", "Base tile", "Z"])
+        self.assertNotIn("Base tile", builtins)
+        self.assertEqual(unused, [])
+        self.assertFalse(self.path.exists())
+
     def test_invalid_file_survives_save_attempt(self):
         for invalid in ('{', '[]', '{"Unknown":["oops"]}', '{"Full build":[]}'):
             self.path.write_text(invalid)
@@ -201,6 +215,13 @@ class AirportPresetTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             GUI.PRESETS.save({}, {"Second": ["osm"]})
         self.assertEqual(GUI.PRESETS.load(), {"First": ["mask"]})
+
+    def test_invalid_imagery_preset_does_not_get_overwritten(self):
+        for invalid in ('{"provider":"BI"}', '{"steps":[]}', '{"steps":[],"provider":null}',
+                        '{"steps":[],"provider":" "}', '{"steps":["oops"],"provider":"BI"}'):
+            self.path.write_text('{"Test":' + invalid + '}')
+            with self.assertRaises(ValueError):
+                GUI.PRESETS.save({}, {})
 
     def test_failed_replace_preserves_last_save_and_cleans_temp_file(self):
         previous = {"Original": ["dsf"]}
@@ -248,7 +269,7 @@ class AirportDialogTest(unittest.TestCase):
 
         self.root.after(100, step)
         dialog = GUI.Ortho4XP_Airport_Tiles_Dialog(
-            self.root, default_year, ["BI", "GO2", "EOX"], "BI"
+            self.root, default_year, ["BI", "GO2", "EOX", "Arc"], "BI"
         )
         if "error" in captured:
             raise captured["error"]
@@ -259,6 +280,58 @@ class AirportDialogTest(unittest.TestCase):
         menu = button.nametowidget(button.cget("menu"))
         menu.tk.call(menu.cget("postcommand"))
         return menu
+
+    def test_most_used_presets_rank_across_rows_and_dialogs(self):
+        custom = {
+            "Normal": ["dsf"],
+            "Normal (BI)": {"steps": ["dsf"], "provider": "BI"},
+            "Normal (Arc)": {"steps": ["dsf"], "provider": "Arc"},
+        }
+        GUI.PRESETS.save({}, custom)
+        original = GUI.PRESETS.preset_path().read_bytes()
+
+        def choose(dialog, captured):
+            dialog.start_batch.set(True)
+            dialog.icao_var.set("RCKH, RCBS, RCTP")
+            self.preset_menu(dialog).invoke("Normal (BI)")
+            self.preset_menu(dialog, "RCTP").invoke("Base tile")
+            self.preset_menu(dialog, "RCKH").invoke("Normal (Arc)")
+            self.preset_menu(dialog, "RCBS").invoke("Normal (Arc)")
+            dialog.icao_var.set("RCKH, RCBS, RCTP, RJTT")
+            dialog.refresh_preset_labels()
+            self.assertEqual(self.preset_menu(dialog).entrycget(0, "label"), "Normal (Arc)")
+            dialog.cancel()
+
+        def reopen(dialog, captured):
+            dialog.start_batch.set(True)
+            dialog.icao_var.set("RCKH")
+            menu = self.preset_menu(dialog, "RCKH")
+            names = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
+                     if menu.type(i) == "command"]
+            self.assertEqual(names[:3], ["Normal (Arc)", "Base tile", "Normal (BI)"])
+            self.assertEqual(len(names), len(set(names)))
+            self.assertEqual(names[-2:], ["Save as preset…", "Save with BI imagery…"])
+            self.assertEqual(dialog.chosen_steps(), {"RCKH": steps(*STEPS)})
+            dialog.cancel()
+
+        self.run_dialog(choose)
+        self.run_dialog(reopen)
+        self.assertEqual(GUI.PRESETS.usage_counts(), {
+            "Normal (BI)": 1, "Base tile": 1, "Normal (Arc)": 2,
+        })
+        self.assertEqual(GUI.PRESETS.preset_path().read_bytes(), original)
+
+    def test_usage_write_failure_does_not_block_selection(self):
+        def act(dialog, captured):
+            dialog.start_batch.set(True)
+            dialog.icao_var.set("RCKH")
+            with mock.patch.object(GUI.PRESETS, "_write_json", side_effect=PermissionError), \
+                    self.assertLogs(GUI.PRESETS.__name__, level="WARNING"):
+                self.preset_menu(dialog).invoke("Base tile")
+            dialog.ok()
+
+        result, _ = self.run_dialog(act)
+        self.assertEqual(result[3], {"RCKH": steps("osm", "mesh", "mask", "dsf")})
 
     def test_preset_colours_follow_theme_including_hover_and_submenu(self):
         def act(dialog, captured):
@@ -324,6 +397,72 @@ class AirportDialogTest(unittest.TestCase):
             "RCTP": steps("osm", "mesh", "mask", "dsf", "grass_overlay"),
         })
 
+    def test_imagery_variants_apply_to_all_or_one_and_follow_provider_changes(self):
+        variants = {p: {"steps": ["dsf"], "provider": p} for p in ("BI", "Arc", "GO2")}
+        GUI.PRESETS.save({}, {"Original": ["dsf"], **variants})
+
+        def act(dialog, captured):
+            dialog.start_batch.set(True)
+            dialog.icao_var.set("RCKH, RCBS")
+            dialog.row("RCBS")["year"].set("2023")
+            self.preset_menu(dialog).invoke("Arc")
+            self.assertEqual(dialog.chosen_providers(), {"RCKH": "Arc", "RCBS": "Arc"})
+            self.preset_menu(dialog, "RCBS").invoke("GO2")
+            dialog.icao_var.set("RCKH, RCBS, RCTP")
+            self.assertEqual(dialog.preset_buttons["RCBS"].cget("text"), "GO2")
+            self.assertEqual(dialog.preset_buttons["RCTP"].cget("text"), "Arc")
+            combo = dialog.table.grid_slaves(row=2, column=2)[0]
+            combo.set("BI")
+            combo.event_generate("<<ComboboxSelected>>")
+            self.assertEqual(dialog.preset_buttons["RCKH"].cget("text"), "BI")
+            self.preset_menu(dialog, "RCTP").invoke("Original")
+            self.assertEqual(dialog.preset_buttons["RCTP"].cget("text"), "Original")
+            dialog.ok()
+
+        result, _ = self.run_dialog(act)
+        self.assertEqual(result[1]["RCBS"], 2023)
+        self.assertEqual(result[2], {"RCKH": "BI", "RCBS": "GO2", "RCTP": "Arc"})
+        self.assertEqual(result[3], {code: steps("dsf") for code in result[2]})
+
+    def test_save_with_imagery_and_reopen(self):
+        def save(dialog, captured):
+            dialog.start_batch.set(True)
+            dialog.icao_var.set("RCBS")
+            dialog.row("RCBS")["provider"].set("GO2")
+            dialog.apply_preset("RCBS", "Base tile")
+            with mock.patch.object(GUI.simpledialog, "askstring", return_value="My tile"):
+                self.preset_menu(dialog, "RCBS").invoke("Save with GO2 imagery…")
+            dialog.cancel()
+
+        def reuse(dialog, captured):
+            dialog.start_batch.set(True)
+            dialog.update_step_state()
+            self.preset_menu(dialog).invoke("My tile")
+            dialog.icao_var.set("RCBS")
+            dialog.ok()
+
+        self.run_dialog(save)
+        result, _ = self.run_dialog(reuse)
+        self.assertEqual(result[2], {"RCBS": "GO2"})
+        self.assertEqual(result[3], {"RCBS": steps("osm", "mesh", "mask", "dsf")})
+
+    def test_unavailable_provider_leaves_all_rows_unchanged(self):
+        GUI.PRESETS.save({}, {"Missing": {"steps": ["dsf"], "provider": "Absent"}})
+
+        def act(dialog, captured):
+            dialog.start_batch.set(True)
+            dialog.icao_var.set("RCKH")
+            with mock.patch.object(GUI.messagebox, "showwarning") as warning:
+                self.preset_menu(dialog).invoke("Missing")
+                warning.assert_called_once()
+            self.assertEqual(GUI.PRESETS.usage_counts(), {})
+            self.assertEqual(dialog.all_provider.get(), "BI")
+            dialog.ok()
+
+        result, _ = self.run_dialog(act)
+        self.assertEqual(result[2], {"RCKH": "BI"})
+        self.assertEqual(result[3], {"RCKH": steps(*STEPS)})
+
     def test_custom_preset_saved_from_one_row_reopens_and_can_be_deleted(self):
         def save(dialog, captured):
             dialog.start_batch.set(True)
@@ -352,6 +491,7 @@ class AirportDialogTest(unittest.TestCase):
         result, _ = self.run_dialog(reuse)
         self.assertEqual(result[3], {"RCKH": steps("grass_overlay"), "RCBS": steps("grass_overlay")})
         self.assertEqual(GUI.PRESETS.load(), {})
+        self.assertNotIn("Grass only", GUI.PRESETS.usage_counts())
 
     def test_replace_requires_confirmation_and_builtins_are_protected(self):
         GUI.PRESETS.save({}, {"Mine": ["mask"]})

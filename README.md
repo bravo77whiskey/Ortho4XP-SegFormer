@@ -79,7 +79,13 @@ install it from a pre-built wheel (`Utils/win` has one for Python 3.13).
 Open **Airports** and tick **Start batch build** to enable the **Step preset**
 menus. Choose a preset in **All** to set every airport and the defaults for
 new rows. Choose one in an airport's own row to change just that airport.
-Years and imagery providers stay as you set them.
+Presets leave the year unchanged. Built-ins and steps-only presets also
+leave each row's imagery unchanged.
+
+The menu lists your most-used presets first. Each selection counts once,
+even in **All** or if you later cancel the dialog. Imagery variants count
+separately. Ties keep their original order. Counts persist across sessions
+in `airport_batch_preset_usage.json` beside the presets.
 
 | Preset | Checked steps |
 | --- | --- |
@@ -91,8 +97,13 @@ Years and imagery providers stay as you set them.
 | Generated overlays | Buildings, vegetation and grass |
 | No steps | None |
 
-Adjust any row's checkboxes and choose **Save as preset…** from that row's
-menu. Custom presets are saved immediately in `airport_batch_presets.json`
+Adjust any row's checkboxes and choose **Save as preset…** to save just
+the steps. To save the imagery too, pick the provider in that row and
+choose **Save with Arc imagery…** (the label follows your selection).
+Applying that preset sets both the checkboxes and imagery. If the provider
+is unavailable, the dialog warns you and leaves the row unchanged.
+
+Custom presets are saved immediately in `airport_batch_presets.json`
 beside the global configuration. Reuse a name to update a preset, or choose
 **Delete preset** to remove one. Both actions ask for confirmation.
 
