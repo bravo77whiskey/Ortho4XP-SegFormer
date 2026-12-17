@@ -165,5 +165,29 @@ class BuildingHelpersTest(unittest.TestCase):
         self.assertTrue(inside.any())
 
 
+class EnforceApproachCapsTest(unittest.TestCase):
+    """The final stage over every placement (regression: box tuples mis-indexed)."""
+
+    def test_objects_near_and_far(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        surface = next(s for s in APPROACH.runway_surfaces([AIRPORT]) if s.end == 1)
+        near_lon, near_lat = _out(surface, 600.0)
+        far = (121.5, 23.5, 0.0, "far.obj")
+        near = (near_lon, near_lat, 0.0, "tall.obj")
+        run = SimpleNamespace(
+            approach_surfaces=[surface],
+            placed_facades=[],
+            placed_stock_objects=[far, near],
+            _review_placements={},
+            timings={},
+        )
+        with mock.patch.object(BLD, "_object_footprint_bounds_m", return_value=(-5.0, 5.0, -5.0, 5.0)), \
+                mock.patch.object(BLD, "_object_fits_under", return_value=False):
+            BLD._BuildingOverlayRun._enforce_approach_caps(run)
+        self.assertEqual(run.placed_stock_objects, [far])
+
+
 if __name__ == "__main__":
     unittest.main()

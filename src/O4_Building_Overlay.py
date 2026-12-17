@@ -10634,10 +10634,9 @@ class _BuildingOverlayRun:
         self.placed_facades = facades
         objects = []
         if self.placed_stock_objects:
-            b_w = np.array([b[1] for b in boxes], dtype=np.float64)
-            b_e = np.array([b[2] for b in boxes], dtype=np.float64)
-            b_s = np.array([b[3] for b in boxes], dtype=np.float64)
-            b_n = np.array([b[4] for b in boxes], dtype=np.float64)
+            # boxes are (surface, (west, east, south, north))
+            extents = np.array([box for _s, box in boxes], dtype=np.float64).reshape(-1, 4)
+            b_w, b_e, b_s, b_n = extents.T
             o_lons = np.fromiter((p[0] for p in self.placed_stock_objects),
                                  dtype=np.float64, count=len(self.placed_stock_objects))
             o_lats = np.fromiter((p[1] for p in self.placed_stock_objects),
