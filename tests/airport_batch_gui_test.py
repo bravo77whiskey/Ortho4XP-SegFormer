@@ -1,6 +1,7 @@
 """Airport selection's optional batch launch, without building scenery."""
 
 import sys
+import tempfile
 import tkinter as tk
 import unittest
 from pathlib import Path
@@ -176,6 +177,41 @@ class BatchWindowTileStepsTest(unittest.TestCase):
         self.assertEqual(self.window.confirm_resume.call_args[0][3], tile_steps)
 
 
+class AirportPresetTest(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(folder) / "presets.json"
+        self.enterContext(mock.patch.object(GUI.PRESETS, "preset_path", return_value=self.path))
+
+    def test_builtin_steps_match_batch_keys(self):
+        presets = GUI.PRESETS.BUILTINS
+        self.assertEqual(set(presets["Full build"]), set(STEPS))
+        for selected in presets.values():
+            self.assertTrue(set(selected) <= set(STEPS))
+
+    def test_invalid_file_survives_save_attempt(self):
+        for invalid in ('{', '[]', '{"Unknown":["oops"]}', '{"Full build":[]}'):
+            self.path.write_text(invalid)
+            with self.assertRaises(ValueError):
+                GUI.PRESETS.save({}, {"New": ["mask"]})
+            self.assertEqual(self.path.read_text(), invalid)
+
+    def test_stale_dialog_cannot_clobber_newer_presets(self):
+        GUI.PRESETS.save({}, {"First": ["mask"]})
+        with self.assertRaises(ValueError):
+            GUI.PRESETS.save({}, {"Second": ["osm"]})
+        self.assertEqual(GUI.PRESETS.load(), {"First": ["mask"]})
+
+    def test_failed_replace_preserves_last_save_and_cleans_temp_file(self):
+        previous = {"Original": ["dsf"]}
+        GUI.PRESETS.save({}, previous)
+        with mock.patch.object(Path, "replace", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                GUI.PRESETS.save(previous, {})
+        self.assertEqual(GUI.PRESETS.load(), previous)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+
 class AirportDialogTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -189,6 +225,11 @@ class AirportDialogTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.root.destroy()
 
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        path = Path(folder) / "presets.json"
+        self.enterContext(mock.patch.object(GUI.PRESETS, "preset_path", return_value=path))
+
     def run_dialog(self, act, default_year=2025):
         """Open the dialog, let act(dialog) inspect and fill it, return result."""
         captured = {}
@@ -199,13 +240,142 @@ class AirportDialogTest(unittest.TestCase):
                 if isinstance(child, GUI.Ortho4XP_Airport_Tiles_Dialog)
             )
             dialog.update_idletasks()
-            act(dialog, captured)
+            try:
+                act(dialog, captured)
+            except Exception as exc:
+                captured["error"] = exc
+                dialog.cancel()
 
         self.root.after(100, step)
         dialog = GUI.Ortho4XP_Airport_Tiles_Dialog(
             self.root, default_year, ["BI", "GO2", "EOX"], "BI"
         )
+        if "error" in captured:
+            raise captured["error"]
         return dialog.result, captured
+
+    def preset_menu(self, dialog, icao=None):
+        button = dialog.preset_buttons[icao]
+        menu = button.nametowidget(button.cget("menu"))
+        menu.tk.call(menu.cget("postcommand"))
+        return menu
+
+    def test_preset_colours_follow_theme_including_hover_and_submenu(self):
+        def act(dialog, captured):
+            colors = GUI.THEME.palette()
+            self.assertEqual(dialog.cget("bg"), colors["background"])
+            dialog.start_batch.set(True)
+            dialog.icao_var.set("RCKH")
+            dialog.custom_presets = {"Mine": ["mask"]}
+            style = GUI.ttk.Style(dialog)
+            for icao, button in dialog.preset_buttons.items():
+                name = button.cget("style")
+                for state, bg, fg in (
+                    ((), "entry_background", "entry_foreground"),
+                    (("active",), "hover_background", "button_foreground"),
+                    (("active", "pressed"), "select_background", "select_foreground"),
+                    (("disabled", "active"), "background", "muted"),
+                ):
+                    self.assertEqual(style.lookup(name, "background", state), colors[bg])
+                    self.assertEqual(style.lookup(name, "foreground", state), colors[fg])
+                    self.assertEqual(style.lookup(name, "arrowcolor", state), colors[fg])
+                menu = self.preset_menu(dialog, icao)
+                delete = menu.nametowidget(menu.entrycget("Delete preset", "menu"))
+                for popup in (menu, delete):
+                    for option, key in (
+                        ("background", "entry_background"),
+                        ("foreground", "entry_foreground"),
+                        ("activebackground", "select_background"),
+                        ("activeforeground", "select_foreground"),
+                    ):
+                        self.assertEqual(str(popup.cget(option)), colors[key])
+            dialog.cancel()
+
+        self.addCleanup(GUI.THEME.apply_ttk_style, GUI.ttk.Style(self.root))
+        for theme in ("dark", "light"):
+            with self.subTest(theme=theme), mock.patch.object(GUI.THEME, "ui_theme", theme):
+                GUI.THEME.apply_ttk_style(GUI.ttk.Style(self.root))
+                self.run_dialog(act)
+
+    def test_presets_apply_to_all_or_one_and_keep_other_settings(self):
+        def act(dialog, captured):
+            dialog.icao_var.set("RCKH, RCBS")
+            self.assertTrue(all(b.instate(["disabled"]) for b in dialog.preset_buttons.values()))
+            dialog.start_batch.set(True)
+            dialog.update_step_state()
+            self.assertTrue(all(b.instate(["!disabled"]) for b in dialog.preset_buttons.values()))
+            dialog.row("RCBS")["provider"].set("EOX")
+            dialog.row("RCBS")["year"].set("2023")
+            self.preset_menu(dialog).invoke("Base tile")
+            self.preset_menu(dialog, "RCBS").invoke("Generated overlays")
+            dialog.icao_var.set("RCKH, RCBS, RCTP")
+            self.assertEqual(dialog.preset_buttons["RCBS"].cget("text"), "Generated overlays")
+            dialog.step_buttons[-1].invoke()
+            self.assertEqual(dialog.preset_buttons["RCTP"].cget("text"), "Custom")
+            dialog.ok()
+
+        result, _ = self.run_dialog(act)
+        _, years, imagery, selected = result
+        self.assertEqual(years["RCBS"], 2023)
+        self.assertEqual(imagery["RCBS"], "EOX")
+        self.assertEqual(selected, {
+            "RCKH": steps("osm", "mesh", "mask", "dsf"),
+            "RCBS": steps("bld_overlay", "veg_overlay", "grass_overlay"),
+            "RCTP": steps("osm", "mesh", "mask", "dsf", "grass_overlay"),
+        })
+
+    def test_custom_preset_saved_from_one_row_reopens_and_can_be_deleted(self):
+        def save(dialog, captured):
+            dialog.start_batch.set(True)
+            dialog.icao_var.set("RCKH, RCBS")
+            self.preset_menu(dialog, "RCBS").invoke("No steps")
+            dialog.step_buttons[-1].invoke()
+            with mock.patch.object(GUI.simpledialog, "askstring", return_value=" Grass only "):
+                self.preset_menu(dialog, "RCBS").invoke("Save as preset…")
+            self.assertEqual(dialog.chosen_steps()["RCKH"], steps(*STEPS))
+            dialog.cancel()
+
+        def reuse(dialog, captured):
+            dialog.start_batch.set(True)
+            dialog.update_step_state()
+            self.preset_menu(dialog).invoke("Grass only")
+            dialog.icao_var.set("RCKH, RCBS")
+            menu = self.preset_menu(dialog)
+            delete = menu.nametowidget(menu.entrycget("Delete preset", "menu"))
+            with mock.patch.object(GUI.messagebox, "askyesno", return_value=True):
+                delete.invoke("Grass only")
+            self.assertEqual(dialog.preset_buttons[None].cget("text"), "Custom")
+            dialog.ok()
+
+        self.run_dialog(save)
+        self.assertEqual(GUI.PRESETS.load(), {"Grass only": ["grass_overlay"]})
+        result, _ = self.run_dialog(reuse)
+        self.assertEqual(result[3], {"RCKH": steps("grass_overlay"), "RCBS": steps("grass_overlay")})
+        self.assertEqual(GUI.PRESETS.load(), {})
+
+    def test_replace_requires_confirmation_and_builtins_are_protected(self):
+        GUI.PRESETS.save({}, {"Mine": ["mask"]})
+
+        def act(dialog, captured):
+            dialog.start_batch.set(True)
+            dialog.update_step_state()
+            dialog.apply_preset(None, "Imagery + DSF")
+            with (
+                mock.patch.object(GUI.simpledialog, "askstring", side_effect=[
+                    "full build", "MINE", "mine"
+                ]),
+                mock.patch.object(GUI.messagebox, "showwarning") as warning,
+                mock.patch.object(GUI.messagebox, "askyesno", side_effect=[False, True]),
+            ):
+                dialog.save_preset(None)
+                warning.assert_called_once()
+                dialog.save_preset(None)
+                self.assertEqual(GUI.PRESETS.load(), {"Mine": ["mask"]})
+                dialog.save_preset(None)
+            dialog.cancel()
+
+        self.run_dialog(act)
+        self.assertEqual(GUI.PRESETS.load(), {"Mine": ["dsf"]})
 
     def test_checkbox_is_beside_entry_and_off_by_default(self):
         def act(dialog, captured):

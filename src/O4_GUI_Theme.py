@@ -120,6 +120,20 @@ def checkbutton_options():
     }
 
 
+def menu_options():
+    colors = palette()
+    return {
+        "bg": colors["entry_background"],
+        "fg": colors["entry_foreground"],
+        "activebackground": colors["select_background"],
+        "activeforeground": colors["select_foreground"],
+        "disabledforeground": colors["muted"],
+        "relief": "flat",
+        "borderwidth": 0,
+        "activeborderwidth": 0,
+    }
+
+
 def header_options():
     """Heading of a group of controls."""
     colors = palette()
@@ -337,6 +351,32 @@ def apply_ttk_style(style=None):
         foreground=[("disabled", colors["muted"])],
     )
 
+    style.configure(
+        "O4.TMenubutton",
+        background=field,
+        foreground=colors["entry_foreground"],
+        arrowcolor=colors["entry_foreground"],
+        bordercolor=border,
+        lightcolor=field,
+        darkcolor=field,
+        padding=(4, 1),
+        relief="solid",
+    )
+    menu_fill = [("disabled", bg), ("pressed", colors["select_background"]), ("active", hover)]
+    menu_text = [
+        ("disabled", colors["muted"]),
+        ("pressed", colors["select_foreground"]),
+        ("active", colors["button_foreground"]),
+    ]
+    style.map(
+        "O4.TMenubutton",
+        background=menu_fill,
+        lightcolor=menu_fill,
+        darkcolor=menu_fill,
+        foreground=menu_text,
+        arrowcolor=menu_text,
+        bordercolor=[("focus", accent)],
+    )
     style.configure(
         "O4.TCombobox",
         selectbackground=field,

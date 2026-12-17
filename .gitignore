@@ -10,6 +10,7 @@ venv*/
 .env
 .env.*
 .last_gui_params.txt
+airport_batch_presets.json
 .agents/
 .claude/settings.local.json
 .claude/worktrees/

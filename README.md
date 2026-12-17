@@ -74,6 +74,31 @@ downloads the SegFormer weights.
 GDAL is optional; it is only needed for GeoTIFF elevation sources. On Windows
 install it from a pre-built wheel (`Utils/win` has one for Python 3.13).
 
+## Airport batch presets
+
+Open **Airports** and tick **Start batch build** to enable the **Step preset**
+menus. Choose a preset in **All** to set every airport and the defaults for
+new rows. Choose one in an airport's own row to change just that airport.
+Years and imagery providers stay as you set them.
+
+| Preset | Checked steps |
+| --- | --- |
+| Full build | All ten steps |
+| Base tile | Vector, mesh, masks and imagery/DSF |
+| Imagery + DSF | Imagery/DSF only |
+| Colour + clouds | Colour correction and cloud removal |
+| All overlays | Extract overlays, buildings, vegetation and grass |
+| Generated overlays | Buildings, vegetation and grass |
+| No steps | None |
+
+Adjust any row's checkboxes and choose **Save as preset…** from that row's
+menu. Custom presets are saved immediately in `airport_batch_presets.json`
+beside the global configuration. Reuse a name to update a preset, or choose
+**Delete preset** to remove one. Both actions ask for confirmation.
+
+If airports share a tile, it runs the combined steps from those airports.
+At least one airport needs a checked step to start a build.
+
 ## Using the overlays
 
 1. Build a tile as usual (Assemble vector data, Triangulate, Draw masks,

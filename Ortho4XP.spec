@@ -163,6 +163,7 @@ APP_MODULES = [
     "O4_Mesh_Utils",
     "O4_Mask_Utils",
     "O4_Tile_Utils",
+    "O4_Airport_Presets",
     "O4_Build_State",
     "O4_GUI_Utils",
     "O4_Config_Utils",

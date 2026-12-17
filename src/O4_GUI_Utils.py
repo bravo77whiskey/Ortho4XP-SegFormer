@@ -34,6 +34,7 @@ from O4_Cfg_Vars import (
     list_tile_vars,
 )
 import O4_Version
+import O4_Airport_Presets as PRESETS
 import O4_Airport_Zones as AZONE
 import O4_Cfg_Vars as CFGVARS
 import O4_Imagery_Utils as IMG
@@ -73,8 +74,8 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
     One table row per airport typed in the entry: its Sentinel-2 reference
     year, the imagery provider its tiles are built from, and the batch steps
     its tiles build when Start batch build is ticked. The "All" row sets a
-    column for every airport at once. A row keeps its settings while its
-    code stays in the entry.
+    column or a step preset for every airport at once. A row keeps its
+    settings while its code stays in the entry.
 
     result is (icaos, years, providers, steps): years {icao: year};
     providers {icao: provider code}; steps None to only select the tiles,
@@ -105,9 +106,15 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
         # Settings of every code typed so far, kept while it is retyped.
         self.rows = {}
         self.row_widgets = []
+        try:
+            self.custom_presets = PRESETS.load()
+        except (OSError, ValueError) as exc:
+            self.custom_presets = {}
+            UI.vprint(1, f"Cannot read {PRESETS.preset_path()}: {exc}")
         super().__init__(parent, "Airport tiles")
 
     def body(self, master):
+        THEME.style_window(self)
         master.configure(**THEME.frame_options())
         tk.Label(
             master,
@@ -139,7 +146,10 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
         tk.Label(self.table, text="Imagery", **THEME.label_options()).grid(
             row=0, column=2, sticky=W, padx=(0, 6)
         )
-        for col, step in enumerate(self.step_headers, start=3):
+        tk.Label(self.table, text="Step preset", **THEME.label_options()).grid(
+            row=0, column=3, sticky=W
+        )
+        for col, step in enumerate(self.step_headers, start=4):
             tk.Label(
                 self.table, text=self.step_headers[step], **THEME.label_options()
             ).grid(row=0, column=col, padx=2)
@@ -160,10 +170,13 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
         all_provider_combo.bind(
             "<<ComboboxSelected>>", lambda _e: self.set_all_providers()
         )
-        self.all_steps = {}
+        self.all_steps = {
+            step: tk.BooleanVar(master=self, value=True) for step in self.step_headers
+        }
+        self.preset_buttons = {None: self.preset_button(None)}
+        self.preset_buttons[None].grid(row=1, column=3, padx=(0, 6))
         self.step_buttons = []
-        for col, step in enumerate(self.step_headers, start=3):
-            self.all_steps[step] = tk.BooleanVar(master=self, value=True)
+        for col, step in enumerate(self.step_headers, start=4):
             button = tk.Checkbutton(
                 self.table,
                 variable=self.all_steps[step],
@@ -223,9 +236,10 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
             widget.destroy()
         self.row_widgets = []
         self.step_buttons = self.step_buttons[: len(self.all_steps)]
+        self.preset_buttons = {None: self.preset_buttons[None]}
         codes = self.codes()
         if not codes:
-            self.hint.grid(row=2, column=0, columnspan=3 + len(self.step_headers),
+            self.hint.grid(row=2, column=0, columnspan=4 + len(self.step_headers),
                            sticky=W, pady=(4, 0))
         else:
             self.hint.grid_remove()
@@ -240,16 +254,21 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
             year.grid(row=index, column=1, sticky=W)
             provider = self.provider_combo(settings["provider"])
             provider.grid(row=index, column=2, sticky=W, padx=(0, 6))
-            self.row_widgets += [label, year, provider]
-            for col, step in enumerate(self.step_headers, start=3):
+            preset = self.preset_button(icao)
+            preset.grid(row=index, column=3, padx=(0, 6))
+            self.preset_buttons[icao] = preset
+            self.row_widgets += [label, year, provider, preset]
+            for col, step in enumerate(self.step_headers, start=4):
                 button = tk.Checkbutton(
                     self.table,
                     variable=settings["steps"][step],
+                    command=self.refresh_preset_labels,
                     **THEME.checkbutton_options(),
                 )
                 button.grid(row=index, column=col)
                 self.row_widgets.append(button)
                 self.step_buttons.append(button)
+        self.refresh_preset_labels()
         self.update_step_state()
 
     def set_all_years(self):
@@ -263,11 +282,100 @@ class Ortho4XP_Airport_Tiles_Dialog(simpledialog.Dialog):
     def set_all_steps(self, step):
         for icao in self.codes():
             self.row(icao)["steps"][step].set(self.all_steps[step].get())
+        self.refresh_preset_labels()
+
+    def preset_button(self, icao):
+        button = ttk.Menubutton(self.table, width=19, style="O4.TMenubutton")
+        menu = tk.Menu(button, tearoff=False, **THEME.menu_options())
+        delete = tk.Menu(menu, tearoff=False, **THEME.menu_options())
+        menu.configure(postcommand=lambda: self.populate_presets(menu, delete, icao))
+        button.configure(menu=menu)
+        return button
+
+    def populate_presets(self, menu, delete, icao):
+        """Build the menu on opening so every row sees new presets immediately."""
+        menu.delete(0, END)
+        delete.delete(0, END)
+        for group in (PRESETS.BUILTINS, self.custom_presets):
+            for name in group:
+                menu.add_command(label=name, command=lambda n=name: self.apply_preset(icao, n))
+            if group:
+                menu.add_separator()
+        menu.add_command(label="Save as preset…", command=lambda: self.save_preset(icao))
+        if self.custom_presets:
+            for name in self.custom_presets:
+                delete.add_command(label=name, command=lambda n=name: self.delete_preset(n))
+            menu.add_cascade(label="Delete preset", menu=delete)
+
+    def step_vars(self, icao):
+        return self.all_steps if icao is None else self.row(icao)["steps"]
+
+    def refresh_preset_labels(self):
+        presets = PRESETS.BUILTINS | self.custom_presets
+        for icao, button in self.preset_buttons.items():
+            checked = {s for s, var in self.step_vars(icao).items() if var.get()}
+            current = button.cget("text")
+            if current in presets and checked == set(presets[current]):
+                continue
+            match = next((n for n, steps in presets.items() if checked == set(steps)), "Custom")
+            button.configure(text=match)
+
+    def apply_preset(self, icao, name):
+        steps = (PRESETS.BUILTINS | self.custom_presets)[name]
+        targets = self.preset_buttons if icao is None else [icao]
+        for target in targets:
+            for step, var in self.step_vars(target).items():
+                var.set(step in steps)
+            self.preset_buttons[target].configure(text=name)
+
+    def save_preset(self, icao):
+        name = simpledialog.askstring(
+            "Save step preset", f"Name for the steps in the {icao or 'All'} row:", parent=self
+        )
+        if name is None:
+            return
+        name = name.strip()
+        try:
+            PRESETS.check_name(name)
+        except ValueError as exc:
+            messagebox.showwarning("Step presets", str(exc), parent=self)
+            return
+        for existing in self.custom_presets:
+            if existing.casefold() == name.casefold():
+                if not messagebox.askyesno(
+                    "Step presets", f'Replace preset "{existing}"?', parent=self
+                ):
+                    return
+                name = existing
+                break
+        steps = [s for s, var in self.step_vars(icao).items() if var.get()]
+        if self.store_presets(self.custom_presets | {name: steps}):
+            self.preset_buttons[icao].configure(text=name)
+
+    def delete_preset(self, name):
+        if messagebox.askyesno("Step presets", f'Delete preset "{name}"?', parent=self):
+            remaining = self.custom_presets.copy()
+            del remaining[name]
+            self.store_presets(remaining)
+
+    def store_presets(self, presets):
+        try:
+            PRESETS.save(self.custom_presets, presets)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(
+                "Step presets", f"Cannot save {PRESETS.preset_path()}\n{exc}", parent=self
+            )
+            return False
+        self.custom_presets = presets
+        self.refresh_preset_labels()
+        return True
 
     def update_step_state(self):
         """The steps only matter, and so are only editable, when building."""
         state = "normal" if self.start_batch.get() else "disabled"
         for button in self.step_buttons:
+            button.configure(state=state)
+        for button in self.preset_buttons.values():
             button.configure(state=state)
 
     def chosen_years(self):
