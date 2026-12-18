@@ -39,3 +39,19 @@ decal.
 
 The source texture is read from the local X-Plane install. Its pixels never
 enter this repository, only the generated package.
+
+## Other ortho packs (X-Plane Map Enhancement etc.)
+
+Packs we don't build, such as X-Plane Map Enhancement, which generates its
+`.ter` files on the fly in a virtual drive, use Ortho4XP's stock
+`DECAL_LIB lib/g10/decals/maquify_2_green_key.dcl`. No default X-Plane terrain
+uses that decal, so `library.txt` also has
+`EXPORT_EXCLUDE lib/g10/decals/maquify_2_green_key.dcl ortho_detail.dcl`, and
+those packs get the O4XP decal as well.
+
+`xplane_decal_override.py` keeps the override in place. It restores the pack
+from `G:\Ortho4XP_Review\_data\o4xp_decal_library_backup`, re-adds the line,
+and re-enables the pack in `scenery_packs.ini`. It also warns when another pack
+exports the same path. The Windows scheduled task "O4XP Decal Override" runs it
+at logon and every hour. `--remove` takes the override out. While the override
+is on, `terrain_decal = xplane` tiles get the O4XP decal too.

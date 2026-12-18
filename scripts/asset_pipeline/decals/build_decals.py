@@ -37,6 +37,7 @@ from PIL import Image
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from quilt import quilt  # noqa: E402
+from xplane_decal_override import OVERRIDE  # noqa: E402  (ortho packs we don't build)
 
 NVCOMPRESS = os.path.join(HERE, "..", "..", "..", "Utils", "win", "nvcompress", "nvcompress.exe")
 DEFAULT_XPLANE = r"D:\SteamLibrary\steamapps\common\X-Plane 12"
@@ -129,7 +130,7 @@ def main():
     with open(os.path.join(args.out, "ortho_detail.dcl"), "w", encoding="ascii", newline="\n") as f:
         f.write("A\n1000\nDECAL\n\n" + "\n".join(lines) + "\n")
     with open(os.path.join(args.out, "library.txt"), "w", encoding="ascii", newline="\n") as f:
-        f.write(f"A\n800\nLIBRARY\n\nEXPORT {VIRTUAL} ortho_detail.dcl\n")
+        f.write(f"A\n800\nLIBRARY\n\nEXPORT {VIRTUAL} ortho_detail.dcl\n{OVERRIDE}\n")
     print("\n".join(lines))
 
 
