@@ -3325,10 +3325,19 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
             return
         list_lat_lon = sorted(self.dico_tiles_todo.keys())
         data_deleted = False
+        self._delete_errors = []
         restore_veg = bool(self.v_["Veg replacement"].get()) or (
             bool(self.v_["Tile (whole)"].get()) and not self.grouped
         )
         summary = {"restored": [], "conflicts": [], "skipped": 0}
+        if self.grouped and (
+            self.v_["Tile (whole)"].get() or self.v_["Tile (textures)"].get()
+        ):
+            UI.vprint(
+                1,
+                "Tile (whole) / Tile (textures) delete is skipped for a "
+                "grouped base folder (add a trailing slash for per-tile folders).",
+            )
         # Every step accumulates into data_deleted rather than assigning it:
         # each of these returns True or None, so the last one to run used to
         # decide the closing message on its own, and a run that cleared plenty
@@ -3356,9 +3365,13 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
                 data_deleted |= bool(self.delete_tile_textures(lat, lon))
         if restore_veg:
             self.report_veg_restore(summary)
-        if data_deleted:
+        if self._delete_errors:
+            self.report_delete_errors(self._delete_errors)
+        if data_deleted and not self._delete_errors:
             UI.vprint(1, "Selected cached data removed.")
-        else:
+        elif data_deleted:
+            UI.vprint(1, "Selected cached data partially removed (see errors above).")
+        elif not self._delete_errors:
             UI.vprint(1, "No cached data found.")
         return
 
@@ -3424,64 +3437,105 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
                 + "edits.\n\n" + listed,
             )
 
-    def delete_osm_data(self, lat: int, lon: int) -> None:
-        """Delete cached OSM data."""
-        try:
-            shutil.rmtree(FNAMES.osm_dir(lat, lon))
-            UI.vprint(
-                3,
-                "OSM data removed for tile at " + str(lat) + str(lon),
+    def _record_delete_error(self, tile_tag: str, path: str, reason: str) -> None:
+        errors = getattr(self, "_delete_errors", None)
+        if errors is not None:
+            errors.append((tile_tag, path, reason))
+
+    @staticmethod
+    def report_delete_errors(errors: list[tuple[str, str, str]]) -> None:
+        """Warn loudly when any tile files or links could not be fully removed."""
+        listed = "\n".join(
+            f"{tile}: {path} ({reason})" for tile, path, reason in errors[:10]
+        )
+        if len(errors) > 10:
+            listed += f"\n... and {len(errors) - 10} more"
+        UI.lvprint(0, "Some tile data could not be fully deleted:\n" + listed)
+        messagebox.showwarning(
+            "Batch Delete incomplete",
+            f"Could not fully delete {len(errors)} item(s). Remnants may "
+            "still exist on disk — close X-Plane or any program using these "
+            "files and try again.\n\n" + listed,
+        )
+
+    def _tile_candidate_dirs(self, lat: int, lon: int) -> list[str]:
+        """All per-tile build directories that may hold (lat, lon)."""
+        candidates = [FNAMES.build_dir(lat, lon, self.custom_build_dir)]
+        if (lat, lon) in self.dico_tiles_done:
+            candidates.append(
+                os.path.join(self.working_dir, self.dico_tiles_done[(lat, lon)][-1])
             )
-            return True
-        except FileNotFoundError:
+        parent = getattr(self, "parent", None)
+        if parent is not None and hasattr(parent, "custom_build_dir"):
+            current = parent.custom_build_dir.get()
+            if current != self.custom_build_dir and (
+                not current or current.endswith(("/", "\\"))
+            ):
+                candidates.append(FNAMES.build_dir(lat, lon, current))
+        return candidates
+
+    def delete_osm_data(self, lat: int, lon: int) -> bool:
+        """Delete cached OSM data."""
+        path = FNAMES.osm_dir(lat, lon)
+        try:
+            if SLINK.rmtree_robust(path):
+                UI.vprint(
+                    3,
+                    "OSM data removed for tile at " + str(lat) + str(lon),
+                )
+                return True
             UI.vprint(
                 3,
                 "No OSM data exists for tile at " + str(lat) + str(lon),
             )
+            return False
         except Exception as e:
-            UI.vprint(3, e)
+            UI.lvprint(0, f"ERROR: could not delete OSM data ({path}): {e}")
             _LOGGER.exception(e)
+            self._record_delete_error(FNAMES.short_latlon(lat, lon), path, str(e))
+            return False
 
-    def delete_mask_data(self, lat: int, lon: int) -> None:
+    def delete_mask_data(self, lat: int, lon: int) -> bool:
         """Delete cached mask data."""
+        path = FNAMES.mask_dir(lat, lon)
         try:
-            shutil.rmtree(FNAMES.mask_dir(lat, lon))
-            UI.vprint(
-                3,
-                "Mask data removed for tile at " + str(lat) + str(lon),
-            )
-            return True
-        except FileNotFoundError:
+            if SLINK.rmtree_robust(path):
+                UI.vprint(
+                    3,
+                    "Mask data removed for tile at " + str(lat) + str(lon),
+                )
+                return True
             UI.vprint(
                 3,
                 "No mask data exists for tile at " + str(lat) + str(lon),
             )
+            return False
         except Exception as e:
-            UI.vprint(3, e)
+            UI.lvprint(0, f"ERROR: could not delete mask data ({path}): {e}")
             _LOGGER.exception(e)
+            self._record_delete_error(FNAMES.short_latlon(lat, lon), path, str(e))
+            return False
 
-    def delete_jpeg_imagery(self, lat: int, lon: int) -> None:
-        """Delete ortho JPEG immagery."""
+    def delete_jpeg_imagery(self, lat: int, lon: int) -> bool:
+        """Delete ortho JPEG imagery."""
+        path = os.path.join(FNAMES.Imagery_dir, FNAMES.long_latlon(lat, lon))
         try:
-            shutil.rmtree(
-                os.path.join(
-                    FNAMES.Imagery_dir,
-                    FNAMES.long_latlon(lat, lon),
+            if SLINK.rmtree_robust(path):
+                UI.vprint(
+                    3,
+                    "Jpeg imagery removed for tile at " + str(lat) + str(lon),
                 )
-            )
-            UI.vprint(
-                3,
-                "Jpeg imagery removed for tile at " + str(lat) + str(lon),
-            )
-            return True
-        except FileNotFoundError:
+                return True
             UI.vprint(
                 3,
                 "No jpeg imagery exists for tile at " + str(lat) + str(lon),
             )
+            return False
         except Exception as e:
-            UI.vprint(3, e)
+            UI.lvprint(0, f"ERROR: could not delete jpeg imagery ({path}): {e}")
             _LOGGER.exception(e)
+            self._record_delete_error(FNAMES.short_latlon(lat, lon), path, str(e))
+            return False
 
     def delete_veg_cache(self, lat: int, lon: int) -> bool:
         """Delete SegFormer vegetation inference maps (*_veg.npy) for this tile."""
@@ -3517,54 +3571,78 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         UI.vprint(3, f"Building overlay cache removed for tile at {lat}{lon} ({len(files)} files)")
         return True
 
-    def delete_tile_whole(self, lat: int, lon: int) -> None:
-        """Delete all tile data."""
-        try:
-            shutil.rmtree(FNAMES.build_dir(lat, lon, self.custom_build_dir))
+    def delete_tile_whole(self, lat: int, lon: int) -> bool:
+        """Delete all tile data from both Custom Scenery and Tiles folders."""
+        tile_tag = FNAMES.short_latlon(lat, lon)
+        result = SLINK.delete_tile_files(
+            CFG.custom_scenery_dir,
+            lat,
+            lon,
+            tile_dirs=self._tile_candidate_dirs(lat, lon),
+        )
+        for link in result.removed_links:
             UI.vprint(
-                3,
-                "Tile (whole) removed for tile at " + str(lat) + str(lon),
+                1,
+                f"{os.path.basename(link)} link removed from: "
+                f"{os.path.dirname(link)}",
             )
-            if (lat, lon) in self.dico_tiles_done:
-                self.remove_symlink(lat, lon)
+        for path in result.removed_dirs:
+            UI.vprint(1, f"Tile removed: {path}")
+        for path, reason in result.errors:
+            UI.lvprint(
+                0, f"ERROR: could not fully delete {tile_tag} ({path}): {reason}"
+            )
+            self._record_delete_error(tile_tag, path, reason)
+
+        if (lat, lon) in self.dico_tiles_done:
+            done_dir = os.path.join(
+                self.working_dir, self.dico_tiles_done[(lat, lon)][-1]
+            )
+            if not os.path.lexists(done_dir) or not SLINK.tile_has_dsf(
+                done_dir, lat, lon
+            ):
                 for objid in self.dico_tiles_done[(lat, lon)][:2]:
                     self.canvas.delete(objid)
                 del self.dico_tiles_done[(lat, lon)]
-            return True
-        except FileNotFoundError:
-            UI.vprint(
-                3,
-                "No tile data exists for tile at " + str(lat) + str(lon),
-            )
-        except Exception as e:
-            UI.vprint(3, e)
-            _LOGGER.exception(e)
+            elif result.removed_links:
+                self.mark_linked(lat, lon, False)
 
-    def delete_tile_textures(self, lat: int, lon: int) -> None:
-        """Delete tile textures."""
-        try:
-            shutil.rmtree(
-                os.path.join(
-                    FNAMES.build_dir(
-                        lat,
-                        lon,
-                        self.custom_build_dir,
-                    ),
-                    "textures",
+        if not result and not result.errors:
+            UI.vprint(3, "No tile data exists for tile at " + tile_tag)
+        return bool(result)
+
+    def delete_tile_textures(self, lat: int, lon: int) -> bool:
+        """Delete tile textures across Tiles and Custom Scenery folders."""
+        tile_tag = FNAMES.short_latlon(lat, lon)
+        dirs = self._tile_candidate_dirs(lat, lon)
+        dirs.append(os.path.join(FNAMES.Tile_dir, FNAMES.tile_dir(lat, lon)))
+        cs_dir = SLINK.resolve_custom_scenery_dir(CFG.custom_scenery_dir)
+        if cs_dir and os.path.isdir(cs_dir):
+            dirs.append(os.path.join(cs_dir, FNAMES.tile_dir(lat, lon)))
+
+        seen_real = set()
+        removed_any = False
+        for tile_dir in dirs:
+            if not tile_dir or not os.path.isdir(tile_dir):
+                continue
+            real = os.path.normcase(os.path.realpath(tile_dir))
+            if real in seen_real:
+                continue
+            seen_real.add(real)
+            tex_dir = os.path.join(real, "textures")
+            try:
+                if SLINK.rmtree_robust(tex_dir):
+                    UI.vprint(3, f"Tile (textures) removed: {tex_dir}")
+                    removed_any = True
+            except Exception as e:
+                UI.lvprint(
+                    0, f"ERROR: could not delete tile textures ({tex_dir}): {e}"
                 )
-            )
-            UI.vprint(
-                3,
-                "Tile (textures) removed for tile at " + str(lat) + str(lon),
-            )
-            return True
-        except FileNotFoundError:
-            UI.vprint(
-                3,
-                "No tile textures exists for tile at " + str(lat) + str(lon),
-            )
-        except Exception as e:
-            UI.vprint(3, e)
+                _LOGGER.exception(e)
+                self._record_delete_error(tile_tag, tex_dir, str(e))
+        if not removed_any:
+            UI.vprint(3, "No tile textures exists for tile at " + tile_tag)
+        return removed_any
 
     def select_tile(self, event):
         """Set active tile."""

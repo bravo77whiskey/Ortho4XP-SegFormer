@@ -13,6 +13,7 @@ second time under the canonical name when that happens.
 import os
 import stat
 import subprocess
+import time
 
 import O4_File_Names as FNAMES
 import O4_UI_Utils as UI
@@ -55,8 +56,35 @@ class LinkResult:
 ################################################################################
 # Link primitives
 ################################################################################
+def _strip_win_extended(path):
+    if not _WINDOWS or not path:
+        return path
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
+
+
+def _win_long_path(path):
+    """Prefix long absolute paths with \\\\?\\ on Windows to avoid MAX_PATH."""
+    if not _WINDOWS or not path:
+        return path
+    abs_path = os.path.abspath(path)
+    if abs_path.startswith("\\\\?\\"):
+        return abs_path
+    if len(abs_path) < 240:
+        return abs_path
+    if abs_path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_path[2:]
+    return "\\\\?\\" + abs_path
+
+
 def is_link(path):
     """True for a symlink or (on Windows) a directory junction."""
+    if not path:
+        return False
+    path = os.path.normpath(path)
     try:
         if os.path.islink(path):
             return True
@@ -87,9 +115,9 @@ def same_path(path_a, path_b):
     try:
         return os.path.samefile(path_a, path_b)
     except OSError:
-        return os.path.normcase(os.path.normpath(path_a)) == os.path.normcase(
-            os.path.normpath(path_b)
-        )
+        norm_a = os.path.normcase(os.path.normpath(_strip_win_extended(path_a)))
+        norm_b = os.path.normcase(os.path.normpath(_strip_win_extended(path_b)))
+        return norm_a == norm_b
 
 
 def _is_within(child, parent):
@@ -134,22 +162,191 @@ def make_link(link, target):
 
 def remove_link(path):
     """Remove a link without touching what it points at. True on success."""
+    if not path:
+        return False
+    path = os.path.normpath(path)
     if not is_link(path):
         return False
     # POSIX symlinks (even to directories) go through unlink; Windows junctions
     # and directory symlinks refuse unlink and need rmdir, which drops only the
     # reparse point and leaves the target alone.
+    last_err = None
+    for attempt in range(4):
+        for op in (os.unlink, os.rmdir):
+            try:
+                op(path)
+                return True
+            except FileNotFoundError:
+                return True
+            except OSError as e:
+                last_err = e
+        if not os.path.lexists(path):
+            return True
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        if attempt < 3:
+            time.sleep(0.05 * (2 ** attempt))
+    UI.lvprint(1, "ERROR: could not remove link", path, ":", last_err)
+    return False
+
+
+################################################################################
+# Robust directory removal & complete tile deletion
+################################################################################
+def _make_writable(path):
+    if not path:
+        return
     try:
-        os.unlink(path)
-        return True
+        os.chmod(path, stat.S_IRWXU | stat.S_IWRITE | stat.S_IREAD)
     except OSError:
         pass
+
+
+def _unlink_file(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        _make_writable(os.path.dirname(path))
+        _make_writable(path)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            return
+
+
+def _rmdir_empty(path):
     try:
         os.rmdir(path)
-        return True
-    except OSError as e:
-        UI.lvprint(1, "ERROR: could not remove link", path, ":", e)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        _make_writable(os.path.dirname(path))
+        _make_writable(path)
+        try:
+            os.rmdir(path)
+        except FileNotFoundError:
+            return
+
+
+def _remove_tree_pass(root_path, errors):
+    """One bottom-up pass deleting everything under root_path without following links."""
+    lp = _win_long_path(root_path)
+    if not os.path.lexists(lp):
+        return
+    if is_link(lp):
+        if not remove_link(lp) and os.path.lexists(lp):
+            errors.append((root_path, OSError(f"Could not remove link {root_path}")))
+        return
+    try:
+        entries = list(os.scandir(lp))
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        _make_writable(lp)
+        try:
+            entries = list(os.scandir(lp))
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            errors.append((root_path, exc))
+            return
+    except NotADirectoryError:
+        try:
+            _unlink_file(lp)
+        except OSError as exc:
+            errors.append((root_path, exc))
+        return
+    except OSError as exc:
+        errors.append((root_path, exc))
+        return
+
+    for entry in entries:
+        ep = entry.path
+        display = _strip_win_extended(ep)
+        if is_link(ep):
+            if not remove_link(ep) and os.path.lexists(ep):
+                errors.append((display, OSError(f"Could not remove link {display}")))
+            continue
+        try:
+            is_dir = entry.is_dir(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append((display, exc))
+            continue
+        if is_dir:
+            _remove_tree_pass(display, errors)
+        else:
+            try:
+                _unlink_file(ep)
+            except OSError as exc:
+                errors.append((display, exc))
+
+    try:
+        _rmdir_empty(lp)
+    except OSError as exc:
+        errors.append((root_path, exc))
+
+
+def rmtree_robust(path, *, retries=5, retry_delay=0.05):
+    """Delete a file, link, or directory tree thoroughly.
+
+    Clears read-only attributes, never follows symlinks/junctions into their
+    targets, supports Windows long paths, and retries transient locks so
+    half-deleted remnants are not left behind. Returns True when something
+    existed and was removed, False when path did not exist, and raises OSError
+    if anything still remains on disk.
+    """
+    if not path:
         return False
+    norm = os.path.normpath(path)
+    lp = _win_long_path(norm)
+    if not os.path.lexists(lp):
+        return False
+    if is_link(lp):
+        if remove_link(lp) and not os.path.lexists(lp):
+            return True
+        raise OSError(f"Could not remove link: {norm}")
+
+    last_errors = []
+    for attempt in range(retries + 1):
+        errors = []
+        _remove_tree_pass(norm, errors)
+        if not os.path.lexists(lp):
+            return True
+        last_errors = errors
+        if attempt < retries:
+            time.sleep(min(0.5, retry_delay * (2 ** attempt)))
+
+    if last_errors:
+        sample_path, sample_exc = last_errors[0]
+        raise OSError(
+            f"Could not fully delete {norm} ({len(last_errors)} item(s) remaining, "
+            f"e.g. {sample_path}: {sample_exc})"
+        ) from sample_exc
+    raise OSError(f"Could not fully delete {norm}: path still exists.")
+
+
+class DeleteResult:
+    """Outcome of deleting one tile from Custom Scenery and Tiles folders."""
+
+    def __init__(self, removed_links=None, removed_dirs=None, errors=None):
+        self.removed_links = list(removed_links or ())
+        self.removed_dirs = list(removed_dirs or ())
+        self.errors = list(errors or ())
+
+    def __bool__(self):
+        return bool(self.removed_links or self.removed_dirs)
+
+    def __repr__(self):
+        return (
+            f"DeleteResult(removed_links={self.removed_links!r}, "
+            f"removed_dirs={self.removed_dirs!r}, errors={self.errors!r})"
+        )
 
 
 def iter_links(custom_scenery_dir):
@@ -350,6 +547,136 @@ def remove_tile_link(custom_scenery_dir, build_dir, lat, lon, grouped=False):
     """Drop every Custom Scenery link pointing at this tile. Returns removed paths."""
     return remove_links_to(
         custom_scenery_dir, build_dir, link_name_for(build_dir, lat, lon, grouped)
+    )
+
+
+def _lexical_key(path):
+    return os.path.normcase(os.path.abspath(_strip_win_extended(path)))
+
+
+def _append_unique_dir(paths, seen_keys, path):
+    if not path:
+        return
+    norm = os.path.normpath(path)
+    key = _lexical_key(norm)
+    if key not in seen_keys:
+        seen_keys.add(key)
+        paths.append(norm)
+
+
+def _is_protected_root(path, protected_roots):
+    norm = os.path.normpath(os.path.abspath(_strip_win_extended(path)))
+    if os.path.dirname(norm) == norm:
+        return True
+    return any(same_path(norm, root) for root in protected_roots if root)
+
+
+def delete_tile_files(
+    custom_scenery_dir,
+    lat,
+    lon,
+    tile_dirs=(),
+    *,
+    tiles_dir=None,
+    retries=5,
+    retry_delay=0.05,
+):
+    """Completely remove a tile from both Custom Scenery and Tiles folders.
+
+    Links in Custom Scenery are removed first (while target directories still
+    exist so target matching via ``samefile`` works even for renamed links).
+    Real tile directories in Custom Scenery, the active build folder(s), and
+    the program's ``Tiles`` folder are then removed using ``rmtree_robust``.
+    """
+    canonical_name = FNAMES.tile_dir(lat, lon)
+    token = FNAMES.short_latlon(lat, lon)
+    cs_dir = resolve_custom_scenery_dir(custom_scenery_dir)
+    default_tiles_dir = FNAMES.Tile_dir if tiles_dir is None else tiles_dir
+
+    protected_roots = [r for r in (cs_dir, default_tiles_dir) if r]
+    candidate_dirs = []
+    seen_keys = set()
+    for path in tile_dirs or ():
+        _append_unique_dir(candidate_dirs, seen_keys, path)
+    if default_tiles_dir:
+        _append_unique_dir(
+            candidate_dirs, seen_keys, os.path.join(default_tiles_dir, canonical_name)
+        )
+
+    removed_links = []
+    removed_dirs = []
+    errors = []
+
+    # 1. Remove matching links in Custom Scenery BEFORE deleting target folders.
+    if cs_dir and os.path.isdir(cs_dir):
+        target_checks = []
+        for td in candidate_dirs:
+            target_checks.append(td)
+            rp = os.path.realpath(td)
+            if rp and rp != td:
+                target_checks.append(rp)
+
+        for name, link_path, resolved in list(iter_links(cs_dir)):
+            is_canonical = os.path.normcase(name) == os.path.normcase(canonical_name)
+            points_to_candidate = any(
+                same_path(resolved, tc) for tc in target_checks
+            )
+            is_other_tile_link = False
+            if not is_canonical and not points_to_candidate and token in name:
+                if os.path.exists(resolved):
+                    is_other_tile_link = _is_tile_build(resolved, lat, lon)
+                else:
+                    resolved_base = os.path.basename(
+                        os.path.normpath(_strip_win_extended(resolved))
+                    )
+                    is_other_tile_link = (
+                        f"xp_{token}".lower() in name.lower()
+                        or os.path.normcase(resolved_base)
+                        == os.path.normcase(canonical_name)
+                    )
+
+            if not (is_canonical or points_to_candidate or is_other_tile_link):
+                continue
+
+            # If a Custom Scenery link pointed to a renamed build folder inside
+            # the program's Tiles dir, make sure that folder is deleted too.
+            if (
+                default_tiles_dir
+                and os.path.isdir(resolved)
+                and _is_within(resolved, default_tiles_dir)
+                and not same_path(resolved, default_tiles_dir)
+                and _is_tile_build(resolved, lat, lon)
+            ):
+                _append_unique_dir(candidate_dirs, seen_keys, resolved)
+
+            if remove_link(link_path) and not os.path.lexists(link_path):
+                removed_links.append(link_path)
+            elif os.path.lexists(link_path):
+                errors.append((link_path, "Could not remove Custom Scenery link"))
+
+        # 2. If a real (non-link) canonical tile folder sits in Custom Scenery,
+        # queue it for full deletion as well.
+        cs_tile_path = os.path.join(cs_dir, canonical_name)
+        if os.path.lexists(_win_long_path(cs_tile_path)):
+            _append_unique_dir(candidate_dirs, seen_keys, cs_tile_path)
+
+    # 3. Delete every candidate tile directory (Tiles, custom_build_dir, and
+    # any real directory in Custom Scenery).
+    for path in candidate_dirs:
+        if _is_protected_root(path, protected_roots):
+            continue
+        if not os.path.lexists(_win_long_path(path)):
+            continue
+        try:
+            if rmtree_robust(path, retries=retries, retry_delay=retry_delay):
+                removed_dirs.append(path)
+        except OSError as exc:
+            errors.append((path, str(exc)))
+
+    return DeleteResult(
+        removed_links=removed_links,
+        removed_dirs=removed_dirs,
+        errors=errors,
     )
 
 
