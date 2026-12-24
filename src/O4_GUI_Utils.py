@@ -2047,6 +2047,9 @@ class Ortho4XP_Custom_ZL(tk.Toplevel):
         self.coords = []
         self.polygon_list = []
         self.polyobj_list = []
+        self.ctp_thread = None  # downloads the preview self.ctp_file
+        self.ctp_file = None
+        self.preview_poll = None  # pending after() that waits for it
 
         tk.Toplevel.__init__(self)
         THEME.style_window(self)
@@ -2261,20 +2264,52 @@ class Ortho4XP_Custom_ZL(tk.Toplevel):
             self.latmin, self.lonmax, zoomlevel
         )
         filepreview = FNAMES.preview(lat, lon, zoomlevel, provider_code)
-        if os.path.isfile(filepreview) != True:
+        downloading = (
+            self.ctp_thread is not None
+            and self.ctp_thread.is_alive()
+            and self.ctp_file == filepreview
+        )
+        if not downloading and not os.path.isfile(filepreview):
             fargs_ctp = [lat, lon, zoomlevel, provider_code]
+            self.ctp_file = filepreview
             self.ctp_thread = threading.Thread(
                 target=IMG.create_tile_preview, args=fargs_ctp, daemon=True
             )
             self.ctp_thread.start()
-            fargs_dispp = [filepreview, lat, lon]
-            dispp_thread = threading.Thread(
-                target=self.show_tile_preview, args=fargs_dispp, daemon=True
-            )
-            dispp_thread.start()
+            downloading = True
+        self.cancel_preview_poll()
+        if downloading:
+            self.wait_for_preview(self.ctp_thread, filepreview, lat, lon)
         else:
             self.show_tile_preview(filepreview, lat, lon)
         return
+
+    def wait_for_preview(self, thread, filepreview, lat, lon):
+        """Show the preview once its download thread is done.
+
+        Polled from the GUI thread, never drawn from a worker: a Tk call of
+        more than 64 words made from another thread crashes the process
+        (access violation in _tkinter, Python 3.12.2), and one rounded
+        airport zone is a polygon of over 130 coordinates.
+        """
+        self.preview_poll = None
+        if thread.is_alive():
+            self.preview_poll = self.after(
+                100, self.wait_for_preview, thread, filepreview, lat, lon
+            )
+        elif os.path.isfile(filepreview):
+            self.show_tile_preview(filepreview, lat, lon)
+        else:
+            UI.vprint(0, "Could not download the preview", filepreview)
+
+    def cancel_preview_poll(self):
+        if self.preview_poll is not None:
+            self.after_cancel(self.preview_poll)
+            self.preview_poll = None
+
+    def destroy(self):
+        self.cancel_preview_poll()
+        tk.Toplevel.destroy(self)
 
     def show_tile_preview(self, filepreview, lat, lon):
         for item in self.polyobj_list:
@@ -2288,10 +2323,6 @@ class Ortho4XP_Custom_ZL(tk.Toplevel):
             pass
         try:
             self.canvas.delete(self.boundary)
-        except:
-            pass
-        try:
-            self.ctp_thread.join()
         except:
             pass
         self.image = Image.open(filepreview)
