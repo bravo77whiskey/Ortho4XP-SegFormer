@@ -33,7 +33,7 @@ from collections import namedtuple
 
 EARTH_M_PER_DEG_LAT = 110574.0
 BEZIER_STEPS = 8
-_CACHE_VERSION = 4
+_CACHE_VERSION = 5
 # A row 130 boundary that holds less than this share of its own runways' area
 # is not the airfield (KMSP's pack draws one round the terminal only); the
 # airport then takes the outline of its pavement and runway strips instead.
@@ -46,12 +46,32 @@ STRIP_END_M = 60.0
 # Shoulder codes from before XP12 carry no width: assume the ICAO-typical
 # 7.5 m a side (60 m over all for a 45 m runway).
 LEGACY_SHOULDER_M = 7.5
+# apt.dat row 110 surface codes that are natural grass, not hard pavement
+# (3 = Turf/grass).
+APT_GRASS_SURFACES = frozenset({"3"})
 # Draped polygons that are pavement, or painted on it, by their .pol path or,
 # for a pack's own .pol, its texture name.
 PAVEMENT_POL_RE = re.compile(r"pavement|asphalt|concrete|tarmac|apron|taxiway|runway|"
                              r"lib/airport/(markings|lines)/", re.I)
+# .pol SURFACE / LAYER_GROUP values that are unpaved even when the path matches
+# PAVEMENT_POL_RE (e.g. lib/airport/pavement/twy_grass_1.pol).
+UNPAVED_POL_SURFACES = frozenset({"grass", "dirt", "gravel", "lakebed", "snow", "water"})
+UNPAVED_POL_LAYERS = frozenset({"unpaved_taxiways", "unpaved_runways"})
+UV_PARAM = 65535
+# Texture alpha thresholds separating solid pavement from transparent effect /
+# weathering / marking decals.  0.55 sits cleanly above 50% (128/255) uniform
+# semi-transparent tint overlays while keeping genuinely opaque surfaces.
+DEFAULT_ALPHA_CUTOFF = 0.55
+SOLID_OPAQUE_SHARE = 0.85
+TILED_OPAQUE_SHARE = 0.50
+UV_MIN_OPAQUE_SHARE = 0.02
 
 Airport = namedtuple("Airport", "icao pack pavement boundaries lat lon reach_m pack_dir runways")
+# A UV-mapped draped pavement polygon whose texture has both opaque and
+# transparent areas: rasterised per pixel so only opaque pixels exclude grass.
+# rings: [outer, hole, ...], each an (n, 4) float64 array of (lon, lat, s, t).
+# bbox: (lat_s, lon_w, lat_n, lon_e).
+AlphaPavementPatch = namedtuple("AlphaPavementPatch", "texture rings bbox cutoff nowrap")
 # One land runway: per end (1, 2) the runway end, displaced threshold length (m)
 # and apt.dat marking code (0 none, 1 visual, 2 non-precision, 3 precision,
 # 4 UK non-precision, 5 UK precision, 6 EASA non-precision, 7 EASA precision).
@@ -298,7 +318,7 @@ def _parse_airport_lines(lines):
         close_loops()
         try:
             if code == "110":
-                in_pavement = True
+                in_pavement = not (len(parts) > 1 and parts[1] in APT_GRASS_SURFACES)
             elif code == "130":
                 in_boundary = True
             elif code == "100":
@@ -496,66 +516,365 @@ def airports_for_tile(xplane_dir, tile_lat, tile_lon, cache_dir=None, log=print)
     return airports
 
 
-def _pol_is_pavement(pol_def, pack_dir):
-    """True for a draped polygon that is pavement or painted on it."""
+def _resolve_pol_texture(pol_path, tex_rel):
+    """Resolve a .pol's TEXTURE path, honouring X-Plane's .dds/.png fallback."""
+    if not tex_rel:
+        return None
+    base = os.path.join(os.path.dirname(pol_path), tex_rel.replace("\\", "/"))
+    if os.path.isfile(base):
+        return base
+    root, _ = os.path.splitext(base)
+    for ext in (".dds", ".png", ".DDS", ".PNG"):
+        cand = root + ext
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _read_pol_info(pol_path):
+    """Parse directives of one .pol file needed to decide whether it is solid pavement."""
+    info = {
+        "texture": None,
+        "nowrap": False,
+        "surface": None,
+        "layer_group": None,
+        "no_alpha": False,
+        "cutoff": DEFAULT_ALPHA_CUTOFF,
+    }
+    try:
+        with open(pol_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                parts = s.split()
+                key = parts[0]
+                if key in ("TEXTURE", "TEXTURE_NOWRAP") and len(parts) > 1:
+                    info["texture"] = s.split(None, 1)[1].strip()
+                    info["nowrap"] = (key == "TEXTURE_NOWRAP")
+                elif key == "SURFACE" and len(parts) > 1:
+                    info["surface"] = parts[1].lower()
+                elif key == "LAYER_GROUP" and len(parts) > 1:
+                    info["layer_group"] = parts[1].lower()
+                elif key == "NO_ALPHA":
+                    info["no_alpha"] = True
+                elif key == "GLOBAL_no_blend":
+                    if len(parts) > 1:
+                        try:
+                            val = float(parts[1])
+                            if 0.0 < val <= 1.0:
+                                info["cutoff"] = val
+                        except ValueError:
+                            pass
+                    else:
+                        info["cutoff"] = 0.5
+    except OSError:
+        return None
+    return info
+
+
+def _texture_alpha_stats(tex_path, cutoff, alpha_cache=None):
+    """Subsampled alpha coverage of tex_path, or None if the image cannot be read."""
+    key = (tex_path, round(float(cutoff), 3))
+    if alpha_cache is not None and key in alpha_cache:
+        return alpha_cache[key]
+    res = None
+    try:
+        import numpy as np
+        from PIL import Image
+        with Image.open(tex_path) as im:
+            if "A" not in im.mode:
+                res = {"has_alpha": False, "opaque_share": 1.0, "max_a": 1.0}
+            else:
+                a = np.asarray(im.getchannel("A"), dtype=np.uint8)
+                step = max(1, min(a.shape) // 128)
+                sub = a[::step, ::step].astype(np.float32) / 255.0
+                res = {
+                    "has_alpha": True,
+                    "opaque_share": float((sub >= cutoff).mean()),
+                    "max_a": float(sub.max()) if sub.size else 0.0,
+                }
+    except Exception:
+        res = None
+    if alpha_cache is not None:
+        alpha_cache[key] = res
+    return res
+
+
+class _PolLibraryResolver:
+    """Lazy virtual-path -> real .pol resolver over Custom Scenery & default scenery.
+
+    Honours X-Plane ``REGION_DEFINE`` / ``REGION_RECT`` / ``REGION_ALL`` /
+    ``REGION`` blocks for ``(tile_lat, tile_lon)`` so a tile-local override
+    (e.g. a blank .pol replacing a library surface at one airport) never leaks
+    to other tiles.
+    """
+
+    _EXPORT_CMDS = frozenset({"EXPORT", "EXPORT_EXCLUDE", "EXPORT_BACKUP",
+                              "EXPORT_RATIO", "EXPORT_EXTEND", "EXPORT_SEASON"})
+
+    def __init__(self, xplane_dir, tile_lat=None, tile_lon=None):
+        self._xplane_dir = xplane_dir
+        self._tile_lat = tile_lat
+        self._tile_lon = tile_lon
+        self._primary = None
+        self._backup = None
+
+    def _build(self):
+        self._primary, self._backup = {}, {}
+        if not self._xplane_dir:
+            return
+        pack_dirs = []
+        cs = os.path.join(self._xplane_dir, "Custom Scenery")
+        if os.path.isdir(cs):
+            try:
+                import O4_Scenery_Packs as PACKS
+                pack_dirs.extend(p for _, p in PACKS.active_scenery_pack_dirs(cs))
+            except Exception:
+                pass
+        def_root = os.path.join(self._xplane_dir, "Resources", "default scenery")
+        if os.path.isdir(def_root):
+            try:
+                for entry in sorted(os.scandir(def_root), key=lambda e: e.name.lower()):
+                    if entry.is_dir():
+                        pack_dirs.append(entry.path)
+            except OSError:
+                pass
+        for pdir in pack_dirs:
+            lib = os.path.join(pdir, "library.txt")
+            if not os.path.isfile(lib):
+                continue
+            try:
+                with open(lib, "r", encoding="utf-8", errors="ignore") as f:
+                    data = f.read()
+            except OSError:
+                continue
+            if ".pol" not in data.lower():
+                continue
+            regions = {"all": True}
+            cur_def = None
+            cur_active = True
+            for raw in data.splitlines():
+                s = raw.strip()
+                if not s or s.startswith("#"):
+                    continue
+                parts = s.split(None, 1)
+                cmd = parts[0]
+                if cmd == "REGION_DEFINE" and len(parts) > 1:
+                    cur_def = parts[1].split()[0].lower()
+                    regions[cur_def] = False
+                    continue
+                if cmd == "REGION_ALL":
+                    if cur_def is not None:
+                        regions[cur_def] = True
+                    continue
+                if cmd == "REGION_RECT" and len(parts) > 1:
+                    if cur_def is not None and self._tile_lat is not None and self._tile_lon is not None:
+                        rp = parts[1].split()
+                        if len(rp) >= 4:
+                            try:
+                                w, so, e, n = int(rp[0]), int(rp[1]), int(rp[2]), int(rp[3])
+                                if w <= self._tile_lon <= e and so <= self._tile_lat <= n:
+                                    regions[cur_def] = True
+                            except ValueError:
+                                pass
+                    continue
+                if cmd == "REGION" and len(parts) > 1:
+                    cur_active = regions.get(parts[1].split()[0].lower(), False)
+                    continue
+                if not cur_active or len(parts) < 2 or cmd not in self._EXPORT_CMDS:
+                    continue
+                if ".pol" not in parts[1].lower():
+                    continue
+                rest = parts[1].strip()
+                if cmd in ("EXPORT_RATIO", "EXPORT_SEASON"):
+                    rparts = rest.split(None, 2)
+                    if len(rparts) < 3:
+                        continue
+                    vpath, real_rel = rparts[1], rparts[2]
+                else:
+                    rparts = rest.split(None, 1)
+                    if len(rparts) < 2:
+                        continue
+                    vpath, real_rel = rparts[0], rparts[1]
+                vkey = vpath.replace("\\", "/").lower()
+                if not vkey.endswith(".pol"):
+                    continue
+                target = self._backup if cmd == "EXPORT_BACKUP" else self._primary
+                if vkey in target:
+                    continue
+                real_abs = os.path.join(pdir, real_rel.strip().replace("\\", "/"))
+                if os.path.isfile(real_abs):
+                    target[vkey] = real_abs
+
+    def __call__(self, vpath):
+        if self._primary is None:
+            self._build()
+        vkey = vpath.replace("\\", "/").lower()
+        return self._primary.get(vkey) or self._backup.get(vkey)
+
+
+def _infer_xplane_dir(airports):
+    """Best-effort X-Plane root from an airport pack inside Custom Scenery."""
+    for a in airports:
+        if not a.pack_dir:
+            continue
+        parent = os.path.dirname(os.path.abspath(a.pack_dir))
+        if os.path.basename(parent).lower() == "custom scenery":
+            return os.path.dirname(parent)
+    return None
+
+
+def _classify_pol(pol_def, pack_dir, pol_resolver=None, alpha_cache=None):
+    """Classify a DSF POLYGON_DEF entry for grass exclusion.
+
+    Returns:
+      - ("skip", reason): not pavement (reason=None), or unpaved/transparent
+        effect polygon that should allow grass (reason="transparent"|"unpaved");
+      - ("solid", None): opaque pavement polygon (exclude the whole polygon);
+      - ("mixed", (tex_path, cutoff, nowrap, opaque_share, max_a, layer_group)):
+        partially transparent texture -- UV-mapped polygons are rasterised per
+        pixel by alpha, tiled polygons are kept only when opaque_share >=
+        TILED_OPAQUE_SHARE.
+    """
     path = pol_def.replace("\\", "/")
     if not path.lower().endswith(".pol"):
-        return False
-    if PAVEMENT_POL_RE.search(path):
+        return ("skip", None)
+    path_match = bool(PAVEMENT_POL_RE.search(path))
+    pol_path = None
+    if pack_dir:
+        cand = os.path.join(pack_dir, path)
+        if os.path.isfile(cand):
+            pol_path = cand
+    if pol_path is None and path_match and pol_resolver is not None:
+        pol_path = pol_resolver(path)
+    if pol_path is None:
+        # Unresolved library .pol: fall back to the path heuristic.
+        return ("solid", None) if path_match else ("skip", None)
+    info = _read_pol_info(pol_path)
+    if info is None:
+        return ("solid", None) if path_match else ("skip", None)
+    tex_match = bool(info["texture"] and PAVEMENT_POL_RE.search(info["texture"]))
+    if not (path_match or tex_match):
+        return ("skip", None)
+    if info["surface"] in UNPAVED_POL_SURFACES or info["layer_group"] in UNPAVED_POL_LAYERS:
+        return ("skip", "unpaved")
+    if info["no_alpha"]:
+        return ("solid", None)
+    tex_path = _resolve_pol_texture(pol_path, info["texture"])
+    if tex_path is None:
+        # Texture missing on disk (e.g. stripped test fixture): stay conservative.
+        return ("solid", None)
+    stats = _texture_alpha_stats(tex_path, info["cutoff"], alpha_cache=alpha_cache)
+    if stats is None:
+        return ("solid", None)
+    if not stats["has_alpha"] or stats["opaque_share"] >= SOLID_OPAQUE_SHARE:
+        return ("solid", None)
+    if stats["max_a"] < info["cutoff"] or stats["opaque_share"] < UV_MIN_OPAQUE_SHARE:
+        return ("skip", "transparent")
+    return ("mixed", (tex_path, info["cutoff"], info["nowrap"],
+                      stats["opaque_share"], stats["max_a"], info["layer_group"]))
+
+
+def _pol_is_pavement(pol_def, pack_dir, pol_resolver=None, alpha_cache=None):
+    """True for a draped polygon that is solid pavement (or majority-opaque tiled pavement)."""
+    kind, info = _classify_pol(pol_def, pack_dir, pol_resolver=pol_resolver, alpha_cache=alpha_cache)
+    if kind == "solid":
         return True
-    local = os.path.join(pack_dir, path)
-    if not os.path.isfile(local):
-        return False                                # a library .pol by another name
-    try:
-        with open(local, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                parts = line.split(None, 1)
-                if parts and parts[0] in ("TEXTURE", "TEXTURE_NOWRAP") and len(parts) > 1:
-                    return bool(PAVEMENT_POL_RE.search(parts[1]))
-    except OSError:
-        pass
+    if kind == "mixed":
+        return info[3] >= TILED_OPAQUE_SHARE
     return False
 
 
-def dsf_pavement(text_path, pack_dir):
-    """Draped pavement polygons of one disassembled DSF, as [(outer, holes)]."""
-    defs, out = [], []
-    keep, windings, ring = False, [], None
+def _dsf_pavement_layers_with_stats(text_path, pack_dir, pol_resolver=None, alpha_cache=None):
+    """Parse one disassembled DSF into (solid_polys, alpha_patches, n_skipped)."""
+    import numpy as np
+    defs, solid, alpha = [], [], []
+    mode, cur_info, windings, ring = "skip", None, [], None
+    n_skipped = 0
     with open(text_path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             if line.startswith("POLYGON_POINT "):
-                if keep and ring is not None:
+                if ring is not None:
                     parts = line.split()
-                    ring.append((float(parts[1]), float(parts[2])))
+                    if mode == "alpha":
+                        if len(parts) >= 5:
+                            ring.append([float(v) for v in parts[1:5]])
+                    elif len(parts) >= 3:
+                        ring.append((float(parts[1]), float(parts[2])))
             elif line.startswith("BEGIN_WINDING"):
-                ring = [] if keep else None
+                ring = [] if mode != "skip" else None
             elif line.startswith("END_WINDING"):
-                if keep and ring and len(ring) >= 3:
-                    windings.append(ring)
+                if mode != "skip" and ring and len(ring) >= 3:
+                    windings.append(np.asarray(ring, np.float64) if mode == "alpha" else ring)
                 ring = None
             elif line.startswith("BEGIN_POLYGON "):
-                keep = defs[int(line.split()[1])] if int(line.split()[1]) < len(defs) else False
-                windings = []
+                parts = line.split()
+                idx = int(parts[1])
+                param = int(parts[2]) if len(parts) > 2 else 0
+                kind, info = defs[idx] if idx < len(defs) else ("skip", None)
+                mode, cur_info, windings = "skip", None, []
+                if kind == "solid":
+                    mode = "solid"
+                elif kind == "mixed":
+                    tex_path, cutoff, nowrap, opaque_share, max_a, layer_group = info
+                    if param == UV_PARAM:
+                        if layer_group == "markings" and opaque_share < 0.15 and max_a < 0.9:
+                            n_skipped += 1
+                        else:
+                            mode = "alpha"
+                            cur_info = (tex_path, cutoff, nowrap)
+                    elif opaque_share >= TILED_OPAQUE_SHARE:
+                        mode = "solid"
+                    else:
+                        n_skipped += 1
+                elif info in ("transparent", "unpaved"):
+                    n_skipped += 1
             elif line.startswith("END_POLYGON"):
-                if keep and windings:
-                    out.append((windings[0], windings[1:]))
-                keep, windings = False, []
+                if mode == "solid" and windings:
+                    solid.append((windings[0], windings[1:]))
+                elif mode == "alpha" and windings:
+                    outer = windings[0]
+                    bbox = (float(outer[:, 1].min()), float(outer[:, 0].min()),
+                            float(outer[:, 1].max()), float(outer[:, 0].max()))
+                    tex_path, cutoff, nowrap = cur_info
+                    alpha.append(AlphaPavementPatch(tex_path, windings, bbox, cutoff, nowrap))
+                mode, cur_info, windings = "skip", None, []
             elif line.startswith("POLYGON_DEF "):
-                defs.append(_pol_is_pavement(line.split(" ", 1)[1].strip(), pack_dir))
-    return out
+                defs.append(_classify_pol(line.split(" ", 1)[1].strip(), pack_dir,
+                                          pol_resolver=pol_resolver, alpha_cache=alpha_cache))
+    return solid, alpha, n_skipped
 
 
-def pack_pavement(airports, tile_lat, tile_lon, dsftool_path, cache_dir, log=print):
-    """Draped pavement from the DSFs of the airports' own packs that cover the
-    tile or its neighbours (an airport near the edge reaches across)."""
+def dsf_pavement_layers(text_path, pack_dir, pol_resolver=None, alpha_cache=None):
+    """Draped pavement of one disassembled DSF: (solid [(outer, holes)], alpha [AlphaPavementPatch])."""
+    solid, alpha, _ = _dsf_pavement_layers_with_stats(
+        text_path, pack_dir, pol_resolver=pol_resolver, alpha_cache=alpha_cache)
+    return solid, alpha
+
+
+def dsf_pavement(text_path, pack_dir, pol_resolver=None, alpha_cache=None):
+    """Solid draped pavement polygons of one disassembled DSF, as [(outer, holes)]."""
+    solid, _, _ = _dsf_pavement_layers_with_stats(
+        text_path, pack_dir, pol_resolver=pol_resolver, alpha_cache=alpha_cache)
+    return solid
+
+
+def pack_pavement_layers(airports, tile_lat, tile_lon, dsftool_path, cache_dir,
+                         xplane_dir=None, log=print):
+    """Draped pavement from the DSFs of the airports' own packs covering the tile
+    or its neighbours.  Returns (solid_polys, alpha_patches)."""
     import O4_Scenery_Packs as PACKS
-    out, seen = [], set()
+    xp = xplane_dir or _infer_xplane_dir(airports)
+    pol_resolver = _PolLibraryResolver(xp, tile_lat=tile_lat, tile_lon=tile_lon) if xp else None
+    alpha_cache = {}
+    solid_out, alpha_out, seen = [], [], set()
     for a in airports:
         if not a.pack_dir or a.pack_dir in seen:
             continue
         seen.add(a.pack_dir)
         nav = os.path.join(a.pack_dir, "Earth nav data")
-        found = 0
+        n_solid = n_alpha = n_skipped = 0
         for la in (tile_lat - 1, tile_lat, tile_lat + 1):
             for lo in (tile_lon - 1, tile_lon, tile_lon + 1):
                 sub = f"{la - la % 10:+03d}{lo - lo % 10:+04d}"
@@ -564,12 +883,32 @@ def pack_pavement(airports, tile_lat, tile_lon, dsftool_path, cache_dir, log=pri
                     continue
                 try:
                     text = PACKS.ensure_cached_dsf_text(dsf, dsftool_path, cache_dir)
-                    polys = dsf_pavement(text, a.pack_dir)
+                    solid, alpha, skipped = _dsf_pavement_layers_with_stats(
+                        text, a.pack_dir, pol_resolver=pol_resolver, alpha_cache=alpha_cache)
                 except Exception as exc:            # unreadable DSF: keep the apt.dat pavement
                     log(f"[Grass] {a.pack}: DSF unreadable, skipped: {dsf}: {exc}")
                     continue
-                out.extend(polys)
-                found += len(polys)
-        if found:
-            log(f"[Grass] {a.pack}: {found} draped pavement polygons")
-    return out
+                solid_out.extend(solid)
+                alpha_out.extend(alpha)
+                n_solid += len(solid)
+                n_alpha += len(alpha)
+                n_skipped += skipped
+        if n_solid or n_alpha or n_skipped:
+            parts = []
+            if n_solid:
+                parts.append(f"{n_solid} solid")
+            if n_alpha:
+                parts.append(f"{n_alpha} alpha-masked")
+            if n_skipped:
+                parts.append(f"{n_skipped} transparent/unpaved skipped")
+            log(f"[Grass] {a.pack}: draped pavement ({', '.join(parts)})")
+    return solid_out, alpha_out
+
+
+def pack_pavement(airports, tile_lat, tile_lon, dsftool_path, cache_dir,
+                  xplane_dir=None, log=print):
+    """Solid draped pavement from the DSFs of the airports' own packs."""
+    solid, _ = pack_pavement_layers(
+        airports, tile_lat, tile_lon, dsftool_path, cache_dir,
+        xplane_dir=xplane_dir, log=log)
+    return solid

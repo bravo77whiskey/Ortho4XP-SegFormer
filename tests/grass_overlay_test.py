@@ -94,6 +94,14 @@ class AptParseTest(unittest.TestCase):
         airports = {icao: (pav, bnd) for icao, pav, bnd in APT.parse_apt_dat(self.path)}
         self.assertEqual(airports["NOPV"], ([], []))
 
+    def test_apt_turf_taxiway_is_not_excluded_as_pavement(self):
+        turf = APT_DAT.replace("110 1 0.25 0.00 Apron", "110 3 0.25 0.00 GrassPad")
+        path = os.path.join(self.tmp.name, "turf.dat")
+        _write(path, turf)
+        pavement, _ = dict((i, (p, b)) for i, p, b in APT.parse_apt_dat(path))["TEST"]
+        # Only the asphalt runway stays; the turf (surface 3) polygon is skipped.
+        self.assertEqual(len(pavement), 1)
+
 
 class AirportPriorityTest(unittest.TestCase):
     """The first enabled pack in scenery_packs.ini defining an airport wins."""
@@ -255,6 +263,231 @@ class PackPavementTest(unittest.TestCase):
         self.assertEqual([round(o[0][0]) for o, _ in polys], [20, 22, 24])
         self.assertEqual(len(polys[0][1]), 1)
         self.assertEqual(polys[0][0][1], (20.001, 10.0))      # lon, lat; UVs dropped
+
+    def test_transparent_and_unpaved_pols_are_filtered_and_uv_mixed_pols_are_alpha_masked(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as pack:
+            # 0: solid opaque asphalt (RGB, no alpha)
+            Image.new("RGB", (16, 16), (60, 60, 60)).save(os.path.join(pack, "solid_asphalt.png"))
+            _write(os.path.join(pack, "solid_asphalt.pol"),
+                   "A\n850\nDRAPED_POLYGON\nTEXTURE solid_asphalt.png\nSURFACE asphalt\n")
+            # 1: invisible concrete (alpha = 0 everywhere) -> skip
+            Image.new("RGBA", (16, 16), (80, 80, 80, 0)).save(os.path.join(pack, "invis.png"))
+            _write(os.path.join(pack, "invis_concrete.pol"),
+                   "A\n850\nDRAPED_POLYGON\nTEXTURE invis.png\nSURFACE concrete\n")
+            # 2: uniform 50% semi-transparent asphalt tint (alpha = 128) -> skip
+            Image.new("RGBA", (16, 16), (40, 40, 40, 128)).save(os.path.join(pack, "tint.png"))
+            _write(os.path.join(pack, "asphalt_semitransp.pol"),
+                   "A\n850\nDRAPED_POLYGON\nTEXTURE tint.png\nSURFACE asphalt\nLAYER_GROUP runways +3\n")
+            # 3: tiled sparse dirt/crack decal (5% opaque) -> skip when tiled
+            sparse = np.zeros((32, 32, 4), np.uint8)
+            sparse[:4, :12] = (30, 30, 30, 220)   # ~4.7% opaque
+            Image.fromarray(sparse).save(os.path.join(pack, "dirt.png"))
+            _write(os.path.join(pack, "apron_dirt.pol"),
+                   "A\n850\nDRAPED_POLYGON\nTEXTURE dirt.png\nSURFACE asphalt\n")
+            # 4: NO_ALPHA overrides low alpha -> solid
+            _write(os.path.join(pack, "asphalt_noalpha.pol"),
+                   "A\n850\nDRAPED_POLYGON\nTEXTURE invis.png\nNO_ALPHA\nSURFACE asphalt\n")
+            # 5: unpaved grass polygon whose path contains "pavement" -> skip
+            _write(os.path.join(pack, "pavement", "twy_grass.pol"),
+                   "A\n850\nDRAPED_POLYGON\nTEXTURE ../solid_asphalt.png\nSURFACE grass\nLAYER_GROUP unpaved_taxiways +1\n")
+            # 6: UV-mapped half-opaque / half-transparent custom apron -> AlphaPavementPatch
+            half = np.zeros((32, 32, 4), np.uint8)
+            half[:, :16] = (90, 90, 90, 255)
+            Image.fromarray(half).save(os.path.join(pack, "half_apron.png"))
+            _write(os.path.join(pack, "custom_apron.pol"),
+                   "A\n850\nDRAPED_POLYGON\nTEXTURE_NOWRAP half_apron.png\nSURFACE concrete\nGLOBAL_no_blend 0.6\n")
+            # 7: faint markings smudge UV decal (low opaque share & max_a < 0.9) -> skip
+            smudge = np.zeros((32, 32, 4), np.uint8)
+            smudge[:8, :8] = (20, 20, 20, 180)    # 6.25% >= 0.55, max_a ~ 0.71
+            Image.fromarray(smudge).save(os.path.join(pack, "smudge.png"))
+            _write(os.path.join(pack, "pavement_smudge.pol"),
+                   "A\n850\nDRAPED_POLYGON\nTEXTURE_NOWRAP smudge.png\nLAYER_GROUP markings +2\n")
+
+            dsf = """POLYGON_DEF solid_asphalt.pol
+POLYGON_DEF invis_concrete.pol
+POLYGON_DEF asphalt_semitransp.pol
+POLYGON_DEF apron_dirt.pol
+POLYGON_DEF asphalt_noalpha.pol
+POLYGON_DEF pavement/twy_grass.pol
+POLYGON_DEF custom_apron.pol
+POLYGON_DEF pavement_smudge.pol
+BEGIN_POLYGON 0 0 2
+BEGIN_WINDING
+POLYGON_POINT 20.0 10.0
+POLYGON_POINT 20.1 10.0
+POLYGON_POINT 20.1 10.1
+END_WINDING
+END_POLYGON
+BEGIN_POLYGON 1 0 2
+BEGIN_WINDING
+POLYGON_POINT 21.0 10.0
+POLYGON_POINT 21.1 10.0
+POLYGON_POINT 21.1 10.1
+END_WINDING
+END_POLYGON
+BEGIN_POLYGON 2 0 2
+BEGIN_WINDING
+POLYGON_POINT 22.0 10.0
+POLYGON_POINT 22.1 10.0
+POLYGON_POINT 22.1 10.1
+END_WINDING
+END_POLYGON
+BEGIN_POLYGON 3 0 2
+BEGIN_WINDING
+POLYGON_POINT 23.0 10.0
+POLYGON_POINT 23.1 10.0
+POLYGON_POINT 23.1 10.1
+END_WINDING
+END_POLYGON
+BEGIN_POLYGON 4 0 2
+BEGIN_WINDING
+POLYGON_POINT 24.0 10.0
+POLYGON_POINT 24.1 10.0
+POLYGON_POINT 24.1 10.1
+END_WINDING
+END_POLYGON
+BEGIN_POLYGON 5 0 2
+BEGIN_WINDING
+POLYGON_POINT 25.0 10.0
+POLYGON_POINT 25.1 10.0
+POLYGON_POINT 25.1 10.1
+END_WINDING
+END_POLYGON
+BEGIN_POLYGON 6 65535 4
+BEGIN_WINDING
+POLYGON_POINT 26.0 10.0 0 0
+POLYGON_POINT 26.1 10.0 1 0
+POLYGON_POINT 26.1 10.1 1 1
+POLYGON_POINT 26.0 10.1 0 1
+END_WINDING
+END_POLYGON
+BEGIN_POLYGON 7 65535 4
+BEGIN_WINDING
+POLYGON_POINT 27.0 10.0 0 0
+POLYGON_POINT 27.1 10.0 1 0
+POLYGON_POINT 27.1 10.1 1 1
+POLYGON_POINT 27.0 10.1 0 1
+END_WINDING
+END_POLYGON
+"""
+            text = os.path.join(pack, "dsf.txt")
+            _write(text, dsf)
+            solid, alpha = APT.dsf_pavement_layers(text, pack)
+            self.assertEqual([round(o[0][0]) for o, _ in solid], [20, 24])
+            self.assertEqual(len(alpha), 1)
+            self.assertEqual(round(alpha[0].bbox[1]), 26)
+            self.assertAlmostEqual(alpha[0].cutoff, 0.6)
+            self.assertTrue(alpha[0].nowrap)
+
+    def test_library_pol_resolver_skips_default_grass_pavement(self):
+        with tempfile.TemporaryDirectory() as xp:
+            def_pack = os.path.join(xp, "Resources", "default scenery", "airport scenery")
+            _write(os.path.join(def_pack, "library.txt"),
+                   "A\n800\nLIBRARY\nEXPORT lib/airport/pavement/twy_grass_1.pol sim/twy_grass_1.pol\n"
+                   "EXPORT lib/airport/pavement/asphalt_1.pol sim/asphalt_1.pol\n")
+            _write(os.path.join(def_pack, "sim", "twy_grass_1.pol"),
+                   "A\n850\nDRAPED_POLYGON\nSURFACE grass\nLAYER_GROUP unpaved_taxiways +1\n")
+            _write(os.path.join(def_pack, "sim", "asphalt_1.pol"),
+                   "A\n850\nDRAPED_POLYGON\nNO_ALPHA\nSURFACE asphalt\n")
+            dsf = os.path.join(xp, "dsf.txt")
+            _write(dsf, "POLYGON_DEF lib/airport/pavement/twy_grass_1.pol\n"
+                        "POLYGON_DEF lib/airport/pavement/asphalt_1.pol\n"
+                        "BEGIN_POLYGON 0 0 2\nBEGIN_WINDING\n"
+                        "POLYGON_POINT 20.0 10.0\nPOLYGON_POINT 20.1 10.0\nPOLYGON_POINT 20.1 10.1\n"
+                        "END_WINDING\nEND_POLYGON\n"
+                        "BEGIN_POLYGON 1 0 2\nBEGIN_WINDING\n"
+                        "POLYGON_POINT 21.0 10.0\nPOLYGON_POINT 21.1 10.0\nPOLYGON_POINT 21.1 10.1\n"
+                        "END_WINDING\nEND_POLYGON\n")
+            resolver = APT._PolLibraryResolver(xp)
+            solid, alpha = APT.dsf_pavement_layers(dsf, xp, pol_resolver=resolver)
+            self.assertEqual([round(o[0][0]) for o, _ in solid], [21])
+            self.assertEqual(alpha, [])
+
+    def test_library_pol_resolver_scopes_region_rect_overrides_to_matching_tile(self):
+        with tempfile.TemporaryDirectory() as xp:
+            cs = os.path.join(xp, "Custom Scenery")
+            local_pack = os.path.join(cs, "Local_Override")
+            _write(os.path.join(cs, "scenery_packs.ini"),
+                   "I\n1000 Version\nSCENERY\n\nSCENERY_PACK Custom Scenery/Local_Override/\n")
+            _write(os.path.join(local_pack, "library.txt"),
+                   "A\n800\nLIBRARY\nREGION_DEFINE kbgr\nREGION_RECT -69 44 -69 44\n"
+                   "REGION kbgr\nEXPORT_EXCLUDE lib/airport/pavement/asphalt_1.pol blank.pol\n")
+            _write(os.path.join(local_pack, "blank.pol"), "A\n850\nDRAPED_POLYGON\nSURFACE grass\n")
+            def_pack = os.path.join(xp, "Resources", "default scenery", "sim objects")
+            _write(os.path.join(def_pack, "library.txt"),
+                   "A\n800\nLIBRARY\nEXPORT lib/airport/pavement/asphalt_1.pol asphalt_1.pol\n")
+            _write(os.path.join(def_pack, "asphalt_1.pol"), "A\n850\nDRAPED_POLYGON\nNO_ALPHA\nSURFACE asphalt\n")
+            # Outside (-69, 44): default asphalt_1.pol wins.
+            far = APT._PolLibraryResolver(xp, tile_lat=47, tile_lon=8)
+            self.assertTrue(far("lib/airport/pavement/asphalt_1.pol").endswith("asphalt_1.pol"))
+            # Inside (-69, 44): local override wins.
+            near = APT._PolLibraryResolver(xp, tile_lat=44, tile_lon=-69)
+            self.assertTrue(near("lib/airport/pavement/asphalt_1.pol").endswith("blank.pol"))
+
+    def test_uv_alpha_pavement_only_excludes_opaque_pixels_from_grass(self):
+        from PIL import Image
+        import O4_Addon_Orthos as AO
+        bbox = GRASS.footprint_bbox(28176 * 8, 54800 * 8, 19)     # ~1.1 km
+        lat_s, lon_w, lat_n, lon_e = bbox
+        lat, lon = math.floor(lat_s), math.floor(lon_w)
+        n = 128
+        with tempfile.TemporaryDirectory() as tmp:
+            img = np.zeros((n, n, 3), np.uint8)
+            img[...] = (70, 120, 40)                              # meadow green everywhere
+            Image.fromarray(img).save(os.path.join(tmp, "t.png"))
+            np.save(os.path.join(tmp, "t_cls.npy"), np.full((n, n), 2, np.uint8))
+            # Half-opaque concrete (west) / half-transparent (east) draped over whole tile.
+            tex = np.zeros((64, 64, 4), np.uint8)
+            tex[:, :32] = (100, 100, 100, 255)
+            tex_path = os.path.join(tmp, "half.png")
+            Image.fromarray(tex).save(tex_path)
+            ring = np.array([[lon_w, lat_s, 0.0, 0.0], [lon_e, lat_s, 1.0, 0.0],
+                             [lon_e, lat_n, 1.0, 1.0], [lon_w, lat_n, 0.0, 1.0]], np.float64)
+            patch = APT.AlphaPavementPatch(tex_path, [ring], (lat_s, lon_w, lat_n, lon_e), 0.55, True)
+            mask = AO.alpha_mask(bbox, n, n, [patch])
+            self.assertTrue(mask[n // 2, n // 4])
+            self.assertFalse(mask[n // 2, 3 * n // 4])
+
+            GRASS._worker_init(dict(lat=lat, lon=lon, settings=GRASS.GrassSettings(full_tile=True),
+                                    airports=[], pavement=[], pavement_alpha=[patch],
+                                    roads_raw=[], spill_dir=tmp))
+            r = GRASS._pass1(("t", os.path.join(tmp, "t.png"), bbox, (), os.path.join(tmp, "t_cls.npy")))
+            with np.load(r["spill"]) as npz:
+                sel = np.unpackbits(npz["sel"])[:n * n].reshape(n, n).astype(bool)
+            # West half (opaque concrete) has no grass; east half (transparent) grows grass.
+            self.assertFalse(sel[n // 2, n // 4])
+            self.assertTrue(sel[n // 2, 3 * n // 4])
+
+    def test_uv_alpha_mask_supports_wrapped_uvs_and_holes(self):
+        from PIL import Image
+        import O4_Addon_Orthos as AO
+        bbox = GRASS.footprint_bbox(28176 * 8, 54800 * 8, 19)
+        lat_s, lon_w, lat_n, lon_e = bbox
+        n = 128
+        with tempfile.TemporaryDirectory() as tmp:
+            # West half of texture opaque, tiled 2x horizontally (s in 0..2).
+            tex = np.zeros((32, 32, 4), np.uint8)
+            tex[:, :16] = (255, 255, 255, 255)
+            tex_path = os.path.join(tmp, "wrap.png")
+            Image.fromarray(tex).save(tex_path)
+            outer = np.array([[lon_w, lat_s, 0.0, 0.0], [lon_e, lat_s, 2.0, 0.0],
+                              [lon_e, lat_n, 2.0, 1.0], [lon_w, lat_n, 0.0, 1.0]], np.float64)
+            # Cut a hole inside the first opaque stripe (x in 0..0.25).
+            hole = np.array([
+                [lon_w + 0.05 * (lon_e - lon_w), lat_s + 0.3 * (lat_n - lat_s), 0, 0],
+                [lon_w + 0.20 * (lon_e - lon_w), lat_s + 0.3 * (lat_n - lat_s), 0, 0],
+                [lon_w + 0.20 * (lon_e - lon_w), lat_s + 0.7 * (lat_n - lat_s), 0, 0],
+                [lon_w + 0.05 * (lon_e - lon_w), lat_s + 0.7 * (lat_n - lat_s), 0, 0],
+            ], np.float64)
+            patch = APT.AlphaPavementPatch(tex_path, [outer, hole], (lat_s, lon_w, lat_n, lon_e), 0.55, False)
+            mask = AO.alpha_mask(bbox, n, n, [patch])
+            # Stripes at [0..0.25) and [0.5..0.75) are opaque; [0.25..0.5) and [0.75..1.0) transparent; hole is clear.
+            self.assertFalse(mask[n // 2, int(n * 0.12)])   # inside the hole
+            self.assertTrue(mask[int(n * 0.1), int(n * 0.12)])   # opaque stripe outside hole
+            self.assertFalse(mask[n // 2, int(n * 0.37)])   # first transparent band
+            self.assertTrue(mask[n // 2, int(n * 0.62)])    # second wrapped opaque stripe
+            self.assertFalse(mask[n // 2, int(n * 0.87)])   # second transparent band
 
 
 def _lab(l, a, b, shape=(40, 40)):

@@ -899,6 +899,12 @@ def _pass1(src):
     pave = None
     if _W["pavement"]:
         pave = pavement_mask(_W["pavement"], bbox, h, w, mpp, 0)
+    pave_alpha_patches = AO.patches_in(_W.get("pavement_alpha") or (), bbox)
+    if pave_alpha_patches:
+        ap = AO.alpha_mask(bbox, h, w, pave_alpha_patches, _W["photo_reader"])
+        if ap.any():
+            pave = ap if pave is None else (pave | ap)
+    if pave is not None and pave.any():
         hard |= pave
         r = max(1, int(round(s.pave_buffer_m / mpp)))
         grass &= ~cv2.dilate(pave.astype(np.uint8),
@@ -1214,9 +1220,16 @@ class GrassTile:
         roads = BLD._load_simheaven_network(self.custom_scenery_dir, self.lat, self.lon,
                                             self.dsftool_path, self.cache_dir) if self.dsftool_path else []
         pavement = [p for a in self.airports for p in a.pavement]
+        pavement_alpha = []
+        boxes = [self.sources[f][0] for f in self.class_maps]
         if self.dsftool_path:
-            pavement += APT.pack_pavement(self.airports, self.lat, self.lon, self.dsftool_path,
-                                          self.cache_dir, log=self.log)
+            xplane_dir = os.path.dirname(os.path.abspath(self.custom_scenery_dir)) if self.custom_scenery_dir else None
+            solid_pols, pavement_alpha = APT.pack_pavement_layers(
+                self.airports, self.lat, self.lon, self.dsftool_path,
+                self.cache_dir, xplane_dir=xplane_dir, log=self.log)
+            pavement += solid_pols
+            if pavement_alpha:
+                pavement_alpha = [p for p in pavement_alpha if any(AO.patches_in([p], b) for b in boxes)]
         photos = []
         if s.addon_orthos and self.dsftool_path:
             try:
@@ -1224,9 +1237,9 @@ class GrassTile:
                                                self.dsftool_path, self.cache_dir, log=self.log)
             except Exception as exc:          # the ortho alone, as before
                 self.log(f"[Grass] addon photos not read: {exc}")
-            boxes = [self.sources[f][0] for f in self.class_maps]
             photos = [p for p in photos if any(AO.patches_in([p], b) for b in boxes)]
         cfg = dict(lat=self.lat, lon=self.lon, settings=s, airports=self.airports, pavement=pavement,
+                   pavement_alpha=pavement_alpha,
                    roads_raw=[r for r in roads if r.get("type") in ROAD_HALF_WIDTH_M], spill_dir=self.cache_dir,
                    photos=photos)
         workers = s.workers or max(2, min(8, (os.cpu_count() or 4) - 4))

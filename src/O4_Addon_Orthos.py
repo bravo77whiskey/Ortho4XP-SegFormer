@@ -182,13 +182,16 @@ class PhotoReader:
     """Decoded photos as RGBA, at a resolution near the target's, cached."""
 
     def __init__(self, max_bytes=PHOTO_CACHE_BYTES):
-        self.cache, self.max_bytes, self.widths = {}, max_bytes, {}
+        self.cache, self.max_bytes, self.sizes = {}, max_bytes, {}
+
+    def size(self, path):
+        if path not in self.sizes:
+            with Image.open(path) as probe:
+                self.sizes[path] = probe.size
+        return self.sizes[path]
 
     def width(self, path):
-        if path not in self.widths:
-            with Image.open(path) as probe:
-                self.widths[path] = probe.size[0]
-        return self.widths[path]
+        return self.size(path)[0]
 
     def get(self, path, step):
         key = (path, step)
@@ -287,3 +290,83 @@ def paint(img, bbox, patches, reader=None):
         cov = covered[y0:y1, x0:x1]
         cov[:] = np.maximum(cov, a[..., 0])
     return np.clip(out + 0.5, 0, 255).astype(np.uint8), float((covered > 0.5).mean())
+
+
+def alpha_mask(bbox, h, w, patches, reader=None):
+    """Per-pixel opaque mask of UV-mapped draped pavement polygons (h, w bool).
+
+    Only pixels whose warped texture alpha reaches ``patch.cutoff`` (outside any
+    polygon hole) are marked True, so transparent regions inside a draped
+    polygon keep their grass.
+    """
+    out = np.zeros((h, w), bool)
+    if not patches:
+        return out
+    reader = reader or PhotoReader()
+    lat_s, lon_w, lat_n, lon_e = bbox
+    ym_n, ym_s = _merc_y(lat_n), _merc_y(lat_s)
+    m_per_px = (lon_e - lon_w) * 111320 * math.cos(math.radians(0.5 * (lat_s + lat_n))) / w
+
+    def to_px(ring):
+        x = (ring[:, 0] - lon_w) / (lon_e - lon_w) * w
+        y = (ym_n - _merc_y(ring[:, 1])) / (ym_n - ym_s) * h
+        return np.stack([x, y], -1)
+
+    for p in patches_in(patches, bbox):
+        outer = p.rings[0]
+        dst = to_px(outer)
+        if dst[:, 0].max() < 0 or dst[:, 1].max() < 0 or dst[:, 0].min() >= w or dst[:, 1].min() >= h:
+            continue
+        try:
+            tex_w, tex_h = reader.size(p.texture)
+            gx = float(np.ptp(outer[:, 0])) * 111320.0 * math.cos(math.radians(float(outer[:, 1].mean())))
+            gy = float(np.ptp(outer[:, 1])) * 110574.0
+            su = float(np.ptp(outer[:, 2])) * tex_w
+            sv = float(np.ptp(outer[:, 3])) * tex_h
+            src_m = max(1e-6, math.hypot(gx, gy) / max(1.0, math.hypot(su, sv)))
+            step = 2 ** max(0, int(math.floor(math.log2(max(1.0, m_per_px / src_m)))))
+            src, flip = reader.get(p.texture, step)
+        except Exception:
+            continue
+        sh, sw = src.shape[:2]
+        src_a = np.ascontiguousarray(src[..., 3])
+        uv = np.stack([outer[:, 2] * sw, (outer[:, 3] if flip else 1.0 - outer[:, 3]) * sh], -1)
+        x0, y0 = max(0, int(math.floor(dst[:, 0].min()))), max(0, int(math.floor(dst[:, 1].min())))
+        x1, y1 = min(w, int(math.ceil(dst[:, 0].max())) + 1), min(h, int(math.ceil(dst[:, 1].max())) + 1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        bw, bh = x1 - x0, y1 - y0
+        hole_mask = np.zeros((bh, bw), np.uint8)
+        for hole in p.rings[1:]:
+            cv2.fillPoly(hole_mask, [np.round(to_px(hole) - (x0, y0)).astype(np.int32)], 1)
+        alpha_buf = np.zeros((bh, bw), np.uint8)
+        tri_mask = np.zeros((bh, bw), np.uint8)
+        border = cv2.BORDER_REPLICATE if p.nowrap else cv2.BORDER_WRAP
+        for tri in _triangulate(dst):
+            d = (dst[list(tri)] - (x0, y0)).astype(np.float32)
+            s = uv[list(tri)].astype(np.float32)
+            if abs(float((d[1, 0] - d[0, 0]) * (d[2, 1] - d[0, 1]) - (d[1, 1] - d[0, 1]) * (d[2, 0] - d[0, 0]))) < 1e-6:
+                continue
+            tx0 = max(0, int(math.floor(float(d[:, 0].min()))))
+            ty0 = max(0, int(math.floor(float(d[:, 1].min()))))
+            tx1 = min(bw, int(math.ceil(float(d[:, 0].max()))) + 1)
+            ty1 = min(bh, int(math.ceil(float(d[:, 1].max()))) + 1)
+            if tx1 <= tx0 or ty1 <= ty0:
+                continue
+            d_loc = d - np.array([tx0, ty0], dtype=np.float32)
+            m = cv2.getAffineTransform(d_loc, s)
+            warped = cv2.warpAffine(src_a, m, (tx1 - tx0, ty1 - ty0),
+                                    flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                    borderMode=border)
+            tm = np.zeros((ty1 - ty0, tx1 - tx0), np.uint8)
+            cv2.fillConvexPoly(tm, np.round(d_loc).astype(np.int32), 1)
+            sub_mask = tri_mask[ty0:ty1, tx0:tx1]
+            tm &= ~sub_mask & 1
+            sel_tri = tm.astype(bool)
+            alpha_buf[ty0:ty1, tx0:tx1][sel_tri] = warped[sel_tri]
+            sub_mask |= tm
+        thresh = int(math.ceil(p.cutoff * 255.0 - 1e-6))
+        sel = tri_mask.astype(bool) & ~hole_mask.astype(bool) & (alpha_buf >= thresh)
+        if sel.any():
+            out[y0:y1, x0:x1] |= sel
+    return out
