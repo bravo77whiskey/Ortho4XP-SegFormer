@@ -31,10 +31,11 @@ class ColorStepsTest(unittest.TestCase):
         self.tile = _Tile(self.dir.name)
         os.makedirs(os.path.join(self.dir.name, "terrain"))
         os.makedirs(os.path.join(self.dir.name, "textures"))
-        providers = {"BI": {"code": "BI"}, "GO2": {"code": "GO2"}, "EOX": {"code": "EOX"}}
+        providers = {"BI": {"code": "BI"}, "GO2": {"code": "GO2"}, "EOX": {"code": "EOX"},
+                     "Arc": {"code": "Arc"}, "FLT": {"code": "FLT", "color_filters": "warm"}}
         for p in (
             mock.patch.object(CCB.IMG, "providers_dict", providers),
-            mock.patch.object(CCB.IMG, "combined_providers_dict", {}),
+            mock.patch.object(CCB.IMG, "combined_providers_dict", {"EUR": [{"layer_code": "BI"}]}),
             mock.patch.object(CCB.IMG, "local_combined_providers_dict", {}),
             mock.patch.object(CCB, "_jpeg_path", lambda tile, *a: os.path.join(tile.build_dir, "none.jpg")),
         ):
@@ -126,6 +127,69 @@ class ColorStepsTest(unittest.TestCase):
         self.assertEqual(len(todo), 1)
         self.assertEqual(todo[0][0], (20, 10, 16, "BI"))
         self.assertEqual(todo[0][1], "not colour-corrected yet")
+
+    def test_cloud_removal_works_for_every_provider(self):
+        for name in ("1_1_Arc16.dds", "2_2_FLT16.dds", "3_3_EUR16.dds"):
+            self._texture(name)
+        clouds = {a[3]: download for a, _, download in CCB.plan_tile(self.tile, False, True)}
+        self.assertEqual(clouds, {"Arc": False, "FLT": False, "EUR": False})
+        CCB.forget(self.tile)
+        # Filtered and combined providers keep the colours chosen for them.
+        self.assertEqual([a[3] for a, _, _ in CCB.plan_tile(self.tile, True, False)], ["Arc"])
+        self.assertEqual(CCB._steps((2, 2, 16, "FLT"), self.tile, True, True), (False, True))
+        CCB.forget(self.tile)
+
+    def test_fill_sources(self):
+        self.assertEqual(CCB.fill_sources("BI"), ["GO2"])
+        self.assertEqual(CCB.fill_sources("GO2"), ["BI"])
+        self.assertEqual(CCB.fill_sources("Arc"), ["BI", "GO2"])
+        self.assertEqual(CCB.fill_sources("EUR"), ["GO2", "BI"])     # Bing is one of its layers
+
+    def test_fill_stamp_from_before_every_provider_was_filled(self):
+        old = (CCB.MARK_VERSION, (2025 << 16) | CCB.FLAG_FILL | CCB.FLAG_KEPT)
+        self._texture("1_1_BI16.dds", old)
+        self._texture("2_2_Arc16.dds", old)                                 # nothing was filled
+        self._texture("3_3_Arc16.dds", (old[0], CCB._mark_flags(self.tile, False, True)))
+        self.assertEqual([a for a, _, _ in CCB.plan_tile(self.tile, False, True)], [(2, 2, 16, "Arc")])
+        CCB.forget(self.tile)
+
+    def _run_clouds(self, fill_results, downloads_fail=()):
+        """CCB.run on one cloudy Arc texture with a scripted worker; returns its apply job."""
+        attrs = (16, 32, 16, "Arc")
+        self.tile.imprint_masks_to_dds = False
+        phases = []
+
+        def worker(job, _path):
+            phases.append(job)
+            if job["phase"] == "fit":
+                return {"Arc_16": {"cloudy": [[16, 32]], "need": [[16, 32]]}}
+            if job["phase"] == "fill":
+                left = fill_results[len(phases) - 2]
+                return {"Arc_16": {"left": left, "need": left}}
+            return {"done": [attrs]}
+
+        import O4_Overlay_Pipeline as PIPELINE
+        with mock.patch.object(PIPELINE, "_venv_exists", lambda: True),                 mock.patch.object(CCB, "_run_worker", worker),                 mock.patch.object(CCB, "server_years", lambda: [2019, 2020, 2021, 2022, 2023, 2024, 2025]),                 mock.patch.object(CCB.TMAT, "enabled", lambda tile: False),                 mock.patch.object(CCB.FNAMES, "resource_path", lambda p: os.path.join(self.dir.name, p)),                 mock.patch.object(CCB.IMG, "providers_dict",
+                                  {**CCB.IMG.providers_dict, "EOX": {"code": "EOX", "url_template": ""}}),                 mock.patch.object(CCB.IMG, "build_jpeg_ortho",
+                                  lambda tile, tx, ty, zl, prov: int(prov not in downloads_fail)):
+            self.assertEqual(CCB.run(self.tile, [attrs], correct=False, fill=True), {attrs})
+        return phases[-1]["groups"][0]
+
+    def test_fill_stops_at_the_first_clear_source(self):
+        gj = self._run_clouds([[]])
+        self.assertEqual([f["provider"] for f in gj["fills"]], ["BI"])
+        self.assertNotIn("reference_years", gj)
+
+    def test_cloud_in_every_source_is_filled_from_sentinel(self):
+        gj = self._run_clouds([[[16, 32]], [[16, 32]]])
+        self.assertEqual([f["provider"] for f in gj["fills"]], ["BI", "GO2"])
+        self.assertEqual(len(gj["reference_years"]), CCB.FILL_YEARS)
+        self.assertTrue(gj["targets"][0]["reference_fill"])
+
+    def test_failed_fill_download_is_not_stamped_as_filled(self):
+        target = self._run_clouds([[[16, 32]]], downloads_fail=("GO2",))["targets"][0]
+        self.assertFalse(target["flags"] & CCB.FLAG_FILL)
+        self.assertFalse(target["reference_fill"])
 
 
 if __name__ == "__main__":

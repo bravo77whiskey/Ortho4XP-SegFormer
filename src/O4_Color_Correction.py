@@ -43,6 +43,7 @@ reports cloudy textures) and, once the main process has downloaded the fill
 provider's textures for those, "apply" (corrects, fills and converts every
 texture to DDS with nvcompress).
 """
+import functools
 import json
 import os
 import subprocess
@@ -68,7 +69,6 @@ REF_PROVIDER = "EOX"     # Sentinel-2 cloudless (s2maps.eu, EOX IT Services)
 REF_ZL = 14
 COARSE_ZL = 12           # fit grid
 MARGIN_TILES = 1         # ZL14 reference tiles of context around a group
-FILL_PROVIDERS = {"BI": "GO2", "GO2": "BI"}
 # Reference space -> provider-like rendering, constant so it cannot create
 # seams.  Contrast, exposure and saturation pooled over Bing and Google
 # around the world: (G, O, S) in L' = G L + O, ab' = S ab + T.
@@ -232,6 +232,14 @@ class CP:
     near_m = 400.0
     fill_grow = 4
     fill_full = 0.2
+    white_L = 85.0          # near-white pixels touching a cloud belong to it, whatever the
+    white_C = 10.0          # reference shows there (in the tropics it can be cloudy itself)
+    white_reach = 40        # px (~400 m)
+    clear_rise = 6.0        # L* a year of the reference must be darker by to replace the chosen one ...
+    clear_full = 14.0       # ... and to do so fully
+
+
+LEFT_MIN = 0.1              # fill weight from which cloud left by one fill source goes to the next
 
 
 _lock = threading.Lock()
@@ -607,15 +615,18 @@ def missing_mask(img):
     return blk.repeat_interleave(256, 0).repeat_interleave(256, 1)
 
 
-def _upsample_crop(field, y, x, n, k):
+def _upsample_crop(field, y, x, n, k, mode="bilinear"):
     """Bilinear upsample (x k) of field[:, y:y+n, x:x+n] with one cell of context.
 
     Pixel centres line up with the coarse grid exactly, so two neighbouring
     textures read identical values along their shared edge.
     """
-    crop = field[:, y - 1:y + n + 1, x - 1:x + n + 1]
-    up = F.interpolate(crop[None], scale_factor=k, mode="bilinear", align_corners=False)[0]
-    return up[:, k:k + n * k, k:k + n * k]
+    c = 3 if mode == "bicubic" else 1
+    crop = field[:, y - c:y + n + c, x - c:x + n + c]
+    if k == 1:
+        return crop[:, c:c + n, c:c + n]
+    up = F.interpolate(crop[None], scale_factor=k, mode=mode, align_corners=False)[0]
+    return up[:, c * k:(c + n) * k, c * k:(c + n) * k]
 
 
 def save_tga(arr, path):
@@ -687,6 +698,7 @@ class Group(object):
         self.fields = None
         self.alpha = {}                             # (tx, ty) -> medium cloud alpha (float16 numpy)
         self.medium = {}                            # (tx, ty) -> medium uint8 RGB (numpy)
+        self.miss = {}                              # (tx, ty) -> medium bool, imagery missing (only if any)
 
     def ij(self, tx, ty):
         return (tx - self.x0) // 16, (ty - self.y0) // 16
@@ -818,7 +830,31 @@ class Group(object):
             a, rc = _cloud_alpha(Om, Rm, vm, f)
             alphas[(tx, ty)] = _np(a[pad:-pad, pad:-pad])
             rcs[(tx, ty)] = _np(rc[pad:-pad, pad:-pad])
-        return self._drop_small_clouds(alphas), rcs
+        return self._grow_into_white(self._drop_small_clouds(alphas)), rcs
+
+    def _grow_into_white(self, alphas):
+        """Extend the clouds over the near-white pixels connected to them.
+
+        Where the reference has cloud too, the imagery is not brighter than
+        expected and _cloud_alpha leaves hard-edged holes in the cloud.
+        """
+        pad = CP.white_reach
+        rgbs = {key: v[0] for key, v in self.medium.items()}
+        out = {}
+        for (tx, ty), a in alphas.items():
+            t = torch.from_numpy(self._paste_neighbours(alphas, tx, ty, pad)).to(_dev())
+            if t.max() <= 0.5:
+                out[(tx, ty)] = a
+                continue
+            rgb = self._paste_neighbours(rgbs, tx, ty, pad, 3, np.uint8)
+            lab = srgb_to_lab(torch.from_numpy(rgb).to(_dev()).float() / 255.0)
+            white = (lab[0] > CP.white_L) & (torch.sqrt(lab[1] ** 2 + lab[2] ** 2) < CP.white_C)
+            grown = t > 0.5
+            for _ in range(pad):
+                grown = grown | ((_dilate(grown, 3) > 0) & white)
+            t = torch.maximum(t, (grown & white).float())
+            out[(tx, ty)] = _np(t[pad:-pad, pad:-pad])
+        return out
 
     def _drop_small_clouds(self, alphas):
         """Remove cloud blobs below min_cloud_m2, decided on the whole group.
@@ -922,7 +958,7 @@ class Group(object):
         G, O_ = self.look[:2]
         g, o, s, t = fields
         self.fields = torch.cat([(G * g)[None], (G * o + O_)[None], s[None], t])
-        self.has_missing = {key for key, (a, v) in self.medium.items() if not v.all()}
+        self.miss = {key: ~v for key, (a, v) in self.medium.items() if not v.all()}
         self.ref = None          # free the big arrays
         self.O = self.R = None
         self.medium = {}
@@ -948,8 +984,13 @@ class Group(object):
         img = torch.from_numpy(rgb).to(_dev()).permute(2, 0, 1)
         up = self._fields_at(tx, ty)
         lab = srgb_to_lab(img.float() / 255.0)
-        L = up[0] * lab[0] + up[1]
-        ab = up[2] * lab[1:] + up[3:5]
+        res = self._render(up[0] * lab[0] + up[1], up[2] * lab[1:] + up[3:5], tx, ty, into)
+        miss = missing_mask(img)
+        res[:, miss] = 255
+        return res, miss
+
+    def _render(self, L, ab, tx, ty, into):
+        """L (look applied) and reference-space ab -> uint8 RGB in the look, or in ``into``'s own colours."""
         if into is None and grey_look(self.look):
             _, _, S, T, grey = self.look
             ab = S * dewarm(ab, grey) + torch.tensor(T, dtype=ab.dtype, device=ab.device)[:, None, None]
@@ -958,10 +999,28 @@ class Group(object):
             L = (L - ui[1]) / ui[0].clamp_min(1e-3)
             ab = (ab - ui[3:5]) / ui[2].clamp_min(1e-3)
         out = torch.cat([L[None], ab])
-        res = (lab_to_srgb(out) * 255.0 + 0.5).clamp(0, 255).to(torch.uint8)
-        miss = missing_mask(img)
-        res[:, miss] = 255
-        return res, miss
+        return (lab_to_srgb(out) * 255.0 + 0.5).clamp(0, 255).to(torch.uint8)
+
+    def reference_fill(self, tx, ty, into=None, years=(), pad=16):
+        """The reference itself as fill: (uint8 RGB (3, H, W), its own cloud 0..1 (H, W)).
+
+        ~10 m pixels, so far softer than the imagery: the last resort where
+        every provider has cloud.  Needs load_reference.  years: loaders of
+        other years' mosaics, used where the chosen year has cloud.
+        """
+        i, j = self.ij(tx, ty)
+        y, x, n = self.mt + j * self.cm - pad, self.mt + i * self.cm - pad, self.cm + 2 * pad
+        ref = torch.from_numpy(self.ref[y:y + n, x:x + n].copy()).to(_dev()).permute(2, 0, 1)
+        lab = srgb_to_lab(ref.float() / 255.0)
+        rx0, ry0 = self.reference_window()[:2]
+        lab = _clearest(lab, [_reference_crop(fetch, rx0 + x, ry0 + y, n) for fetch in years])
+        cloud = _reference_cloud(lab).float()[None]
+        if self.calibration:
+            lab = calibrate_lab(lab, self.calibration)
+        lab = _upsample_crop(lab, pad, pad, self.cm, self.km, mode="bicubic")
+        G, O_ = self.look[:2]
+        return (self._render(G * lab[0] + O_, lab[1:], tx, ty, into),
+                _upsample_crop(cloud, pad, pad, self.cm, self.km)[0])
 
     def grown_alpha(self, tx, ty, pad=12):
         """Fill weight source: alpha dilated and feathered, with neighbour context."""
@@ -969,6 +1028,13 @@ class Group(object):
         t = torch.from_numpy(a).to(_dev())
         k = 2 * CP.fill_grow + 1
         return torch.clamp(gblur(_dilate(t, k)[None], 1.5)[0] / CP.fill_full, 0, 1)
+
+    def unusable(self, tx, ty):
+        """0..1 (medium res): where this group's imagery is cloud or missing."""
+        pad = 12
+        a = self.grown_alpha(tx, ty, pad)[pad:-pad, pad:-pad]
+        miss = self.miss.get((tx, ty))
+        return a if miss is None else torch.maximum(a, torch.from_numpy(miss).to(a.device).float())
 
 
 def _reference_cloud(Rm):
@@ -986,6 +1052,37 @@ def _reference_cloud(Rm):
     m = (Rm[0] > CP.ref_cloud_L) & (C < CP.ref_cloud_C) & (std < CP.ref_cloud_std)
     m = _dilate(_erode(m, CP.ref_cloud_open) > 0, CP.ref_cloud_open) > 0
     return _dilate(m, 5) > 0
+
+
+def _reference_crop(fetch, x, y, n):
+    """(n, n) window of a reference mosaic at ZL14 pixel (x, y): uint8 RGB, black where it is not on disk."""
+    out = np.zeros((n, n, 3), np.uint8)
+    for ty in range(y // 4096 * 16, (y + n - 1) // 4096 * 16 + 1, 16):
+        for tx in range(x // 4096 * 16, (x + n - 1) // 4096 * 16 + 1, 16):
+            img = fetch(tx, ty)
+            if img is None:
+                continue
+            px, py = tx * 256, ty * 256
+            x0, y0, x1, y1 = max(px, x), max(py, y), min(px + 4096, x + n), min(py + 4096, y + n)
+            out[y0 - y:y1 - y, x0 - x:x1 - x] = img[y0 - py:y1 - py, x0 - px:x1 - px]
+    return out
+
+
+def _clearest(lab, others):
+    """The reference with its cloud replaced by the darkest of the other years' crops."""
+    if not others:
+        return lab
+    best, best_L = None, None
+    for rgb in others:
+        t = torch.from_numpy(rgb).to(lab.device).permute(2, 0, 1).float()
+        o = srgb_to_lab(t / 255.0)
+        L = gblur(o[:1], 1.5)[0]
+        L = torch.where(t.sum(0) > 0, L, torch.full_like(L, 1e3))
+        best = o if best is None else torch.where(L < best_L, o, best)
+        best_L = L if best_L is None else torch.minimum(L, best_L)
+    rise = gblur(lab[:1], 1.5)[0] - best_L
+    w = torch.clamp((rise - CP.clear_rise) / (CP.clear_full - CP.clear_rise), 0, 1)
+    return lab + gblur(w[None], 1.0) * (best - lab)
 
 
 def _ref_bright(Rm):
@@ -1034,34 +1131,45 @@ def _state_path(state_dir, gid, what):
     return os.path.join(state_dir, f"{gid}.{what}")
 
 
-def _group_from_job(gj, which="textures"):
-    src = gj[which] if which == "textures" else gj["fill"]["textures"]
-    paths = {(t[0], t[1]): t[2] for t in src}
+def _image_loader(files):
+    """fetch(tx, ty) -> uint8 RGB or None, for [[tx, ty, path], ...]; keeps the last few decoded."""
+    paths = {(t[0], t[1]): t[2] for t in files}
+
+    @functools.lru_cache(maxsize=4)
+    def fetch(tx, ty):
+        p = paths.get((tx, ty))
+        return np.asarray(Image.open(p).convert("RGB")) if p and os.path.isfile(p) else None
+    return fetch
+
+
+def _group_from_job(gj, fill=None):
+    """(Group, reference loader) of a job group's textures, or of its fill source number ``fill``."""
+    src = gj if fill is None else gj["fills"][fill]
+    paths = {(t[0], t[1]): t[2] for t in src["textures"]}
 
     def loader(provider, tx, ty):
         p = paths.get((tx, ty))
         if not p or not os.path.isfile(p):
             return None
         return np.array(Image.open(p).convert("RGB"))
-    refs = {(t[0], t[1]): t[2] for t in gj["reference"]}
-
-    def fetch_reference(tx, ty):
-        p = refs.get((tx, ty))
-        return np.asarray(Image.open(p).convert("RGB")) if p and os.path.isfile(p) else None
-    prov = gj["provider"] if which == "textures" else gj["fill"]["provider"]
-    return Group(gj["lat"], gj["zl"], prov, paths.keys(), loader, gj.get("year")), fetch_reference
+    return (Group(gj["lat"], gj["zl"], src["provider"], paths.keys(), loader, gj.get("year")),
+            _image_loader(gj["reference"]))
 
 
 def _save_group(g, state_dir, gid):
     np.save(_state_path(state_dir, gid, "fields.npy"), _np(g.fields))
     np.savez_compressed(_state_path(state_dir, gid, "alpha.npz"),
                         **{f"{tx}_{ty}": a for (tx, ty), a in g.alpha.items() if a.max() > 0})
+    np.savez_compressed(_state_path(state_dir, gid, "miss.npz"),
+                        **{f"{tx}_{ty}": m for (tx, ty), m in g.miss.items()})
 
 
 def _load_group(g, state_dir, gid):
     g.fields = torch.from_numpy(np.load(_state_path(state_dir, gid, "fields.npy"))).to(_dev())
-    with np.load(_state_path(state_dir, gid, "alpha.npz")) as z:
-        g.alpha = {tuple(int(v) for v in k.split("_")): z[k] for k in z.files}
+    for what in ("alpha", "miss"):
+        with np.load(_state_path(state_dir, gid, what + ".npz")) as z:
+            setattr(g, what, {tuple(int(v) for v in k.split("_")): z[k] for k in z.files})
+    return g
 
 
 def _fit(g, fetch_reference, **kw):
@@ -1086,14 +1194,60 @@ def job_fit(job):
             result[gid] = {"failed": str(e)}
             continue
         tex = set(g.textures)
-        cloudy = (set(g.cloudy_textures()) | g.has_missing) & tex
-        need = {(tx + 16 * di, ty + 16 * dj) for (tx, ty) in cloudy
-                for di in (-1, 0, 1) for dj in (-1, 0, 1)} & tex
-        result[gid] = {"cloudy": sorted(cloudy), "need": sorted(need)}
+        cloudy = (set(g.cloudy_textures()) | set(g.miss)) & tex
+        result[gid] = {"cloudy": sorted(cloudy), "need": _with_neighbours(cloudy, tex)}
         msg = f"{gj['provider']} ZL{gj['zl']}: fitted {len(tex)} textures in {time.time() - t0:.0f}s"
         if cloudy:
             msg += f", {len(cloudy)} with cloud or missing tiles"
         _log(msg)
+    return result
+
+
+def _with_neighbours(keys, tex):
+    return sorted({(tx + 16 * di, ty + 16 * dj) for (tx, ty) in keys
+                   for di in (-1, 0, 1) for dj in (-1, 0, 1)} & tex)
+
+
+def _load_fills(gj, state_dir):
+    return [_load_group(_group_from_job(gj, k)[0], state_dir, f"{gj['id']}_fill{k}")
+            for k in range(len(gj.get("fills", ())))]
+
+
+def _still_cloudy(g, fills, keys):
+    """The textures with cloud (or missing imagery) that none of the fill sources shows clear."""
+    left = []
+    for key in keys:
+        rem = g.unusable(*key)
+        for ga in fills:
+            if key in ga.textures:
+                rem = rem * ga.unusable(*key)
+        if rem.max() > LEFT_MIN:
+            left.append(key)
+    return left
+
+
+def job_fill(job):
+    """Fit the newest fill source of every group; report what is cloudy in all of them so far."""
+    result = {}
+    for gj in job["groups"]:
+        gid, k = gj["id"], len(gj["fills"]) - 1
+        t0 = time.time()
+        try:
+            ga, fetch_reference = _group_from_job(gj, k)
+            GPUB.call("colour fit", _fit, ga, fetch_reference, clouds=True, mode=TV)
+            _save_group(ga, job["state_dir"], f"{gid}_fill{k}")
+            g = _load_group(_group_from_job(gj)[0], job["state_dir"], gid)
+            with torch.no_grad():
+                left = _still_cloudy(g, _load_fills(gj, job["state_dir"]), ga.textures)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            _log(f"{gj['provider']} ZL{gj['zl']}: fill from {gj['fills'][k]['provider']} failed ({e})")
+            result[gid] = {"failed": str(e)}
+            continue
+        result[gid] = {"left": left, "need": _with_neighbours(left, set(g.textures))}
+        _log(f"{gj['provider']} ZL{gj['zl']}: fitted {len(ga.textures)} {ga.provider} textures "
+             f"for the cloud fill in {time.time() - t0:.0f}s, {len(left)} still with cloud")
     return result
 
 
@@ -1171,41 +1325,58 @@ def job_apply(job):
     return {"done": done}
 
 
+def _fill(g, res, miss, alts, tx, ty, into, reference_fill, years=()):
+    """Replace the cloud and missing imagery of a texture: each source fills what is left where it is clear."""
+    pad = 12
+
+    def cloud(group):
+        return _upsample_crop(group.grown_alpha(tx, ty, pad)[None], pad, pad, g.cm, g.km)[0]
+    left = torch.maximum(cloud(g), miss.float()).clamp(0, 1)
+    out = res.float() * (1 - left)
+    for ga, alt in alts:
+        cor, miss_a = ga.correct(alt, tx, ty, into=into)
+        w = left * (1 - cloud(ga)) * (~miss_a).float()
+        out += cor.float() * w
+        left = left - w
+    if reference_fill and left.max() > 0:
+        cor, ref_cloud = g.reference_fill(tx, ty, into=into, years=years)
+        w = torch.where(miss, left, left * (1 - ref_cloud))     # a cloudy reference still beats no imagery
+        out += cor.float() * w
+        left = left - w
+    return (out + res.float() * left + 0.5).clamp(0, 255).to(torch.uint8)
+
+
 def _apply_group(job, gj, workers):
     """Correct, fill and convert one group's textures; returns the converted ones."""
     done = []
     gid = gj["id"]
-    g, _ = _group_from_job(gj)
+    g, fetch_reference = _group_from_job(gj)
     _load_group(g, job["state_dir"], gid)
-    ga = None
-    fill_tex = set()
-    alt_paths = {}
-    if gj.get("fill") and gj["fill"]["textures"]:
-        t0 = time.time()
-        ga, fetch_reference = _group_from_job(gj, "fill")
-        GPUB.call("colour fit", _fit, ga, fetch_reference, clouds=True, mode=TV)
-        fill_tex = set(ga.textures)
-        alt_paths = {(t[0], t[1]): t[2] for t in gj["fill"]["textures"]}
-        _log(f"{gj['provider']} ZL{gj['zl']}: fitted {len(fill_tex)} {ga.provider} textures "
-             f"for the cloud fill in {time.time() - t0:.0f}s")
+    fills = _load_fills(gj, job["state_dir"])
+    if any(item["reference_fill"] for item in gj["targets"]):
+        g.load_reference(fetch_reference)
+    years = [_image_loader(refs) for refs in gj.get("reference_years", ())]
     items = gj["targets"]
     tag, version = job["mark"]
 
     def one(item):
         tx, ty, src, out_dds = item["tx"], item["ty"], item["src"], item["dds"]
         mark = (tag, version, item["flags"])
-        alt_path = alt_paths.get((tx, ty), "") if (item["fill"] and (tx, ty) in fill_tex) else ""
-        has_alt = bool(alt_path and os.path.isfile(alt_path))
-        if not item["correct"] and not has_alt and item["stamp_only"] and os.path.isfile(out_dds):
+        with _lock, torch.no_grad():
+            # Cloud can reach a few pixels in from a neighbour, hence not just g.alpha.
+            to_fill = bool(item["fill"] and g.unusable(tx, ty).max() > 0.01)
+        if not item["correct"] and not to_fill and item["stamp_only"] and os.path.isfile(out_dds):
             # Colours kept and nothing to fill: the DDS already is the result.
             _stamp(out_dds, mark)
             return [tx, ty, gj["zl"], gj["provider"]]
         with Image.open(src) as _im:
             rgb = np.array(_im if _im.mode == "RGB" else _im.convert("RGB"))
-        alt = None
-        if has_alt:
-            with Image.open(alt_path) as _aim:
-                alt = np.array(_aim if _aim.mode == "RGB" else _aim.convert("RGB"))
+        alts = []
+        if to_fill:
+            for ga in fills:
+                alt = ga.loader(ga.provider, tx, ty)
+                if alt is not None:
+                    alts.append((ga, alt))
 
         def on_gpu():
             with torch.no_grad():
@@ -1214,17 +1385,13 @@ def _apply_group(job, gj, workers):
                 else:
                     res = torch.from_numpy(rgb).to(_dev()).permute(2, 0, 1)
                     miss = missing_mask(res)
-                if alt is not None:
-                    cor_a, miss_a = ga.correct(alt, tx, ty, into=None if item["correct"] else g)
-                    pad = 12
-                    wm = (g.grown_alpha(tx, ty, pad) * (1 - ga.grown_alpha(tx, ty, pad)))[None]
-                    wf = _upsample_crop(wm, pad, pad, g.cm, g.km)[0]
-                    wf = torch.maximum(wf, miss.float()).clamp(0, 1) * (~miss_a).float()
-                    res = (res.float() * (1 - wf) + cor_a.float() * wf + 0.5).to(torch.uint8)
+                if to_fill:
+                    res = _fill(g, res, miss, alts, tx, ty, None if item["correct"] else g,
+                                item["reference_fill"], years)
                 return _np(res.permute(1, 2, 0))
 
         with _lock:
-            out = GPUB.call("colour", on_gpu)
+            out = GPUB.call("colour", on_gpu, need_mb=3072 if to_fill else None)
         ok = _convert(out, out_dds, item["mask"], job["nvcompress"], job["tmp_dir"], mark)
         if ok and job.get("materials"):
             _material_map(out, out_dds, gj["zl"], job)
@@ -1253,7 +1420,7 @@ def main(job_path):
         raise RuntimeError("torch is not available in this python")
     where = "GPU (" + torch.cuda.get_device_name(0) + ")" if _dev().type == "cuda" else "CPU"
     _log("running on " + where)
-    result = (job_fit if job["phase"] == "fit" else job_apply)(job)
+    result = {"fit": job_fit, "fill": job_fill, "apply": job_apply}[job["phase"]](job)
     with open(job["result"], "w") as f:
         json.dump(result, f)
     if torch.cuda.is_available():

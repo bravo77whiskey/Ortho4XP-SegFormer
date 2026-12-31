@@ -757,15 +757,23 @@ def build_color(tile, correct, fill):
         UI.vprint(1, f"-> {len(todo)} texture(s) to do: "
                      + ", ".join(f"{n} {r}" for r, n in sorted(reasons.items())) + ".")
         fetch = [attrs for attrs, _, download in todo if download]
+        fetched = set()
         if fetch:
+            # Combined providers are set up by Step 3, which may not have run in this session.
+            if any(CCB.is_combined(tile, attrs[3]) and attrs[3] not in IMG.local_combined_providers(tile)
+                   for attrs in fetch):
+                IMG.initialize_local_combined_providers_dict(tile)
             # Already-corrected textures are redone from their orthophoto.
             download_queue = queue.Queue()
+            fetched_queue = queue.Queue()
             for attrs in fetch:
                 download_queue.put(attrs)
-            download_textures(tile, download_queue, queue.Queue(), max_download_slots)
+            download_textures(tile, download_queue, fetched_queue, max_download_slots)
             if UI.red_flag:
                 return 0
-        attrs_list = [attrs for attrs, _, _ in todo if CCB.has_source(tile, attrs)]
+            while not fetched_queue.empty():
+                fetched.add(tuple(fetched_queue.get_nowait()[1:]))
+        attrs_list = [attrs for attrs, _, _ in todo if attrs in fetched or CCB.has_source(tile, attrs)]
         missing_before = {
             attrs for attrs, _, _ in todo
             if not os.path.isfile(CCB._dds_path(tile, *attrs))
@@ -781,7 +789,7 @@ def build_color(tile, correct, fill):
         fallback = [
             attrs for attrs in left
             if attrs in missing_before and not CCB.uses_existing_dds(tile, attrs)
-            and CCB.has_source(tile, attrs)
+            and attrs in attrs_list
         ]
         if fallback and not UI.red_flag:
             UI.vprint(
