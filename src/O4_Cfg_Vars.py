@@ -67,6 +67,14 @@ cfg_app_vars = {
         "default": 4,
         "hint": "Number of parallel threads for dds conversion. Should be mainly dictated by the number of cores in your CPU.",
     },
+    "batch_cpu_workers": {
+        "module": "TILE",
+        "type": int,
+        "default": 3,
+        "values": (1, 2, 3, 4, 6, 8),
+        "short_name": "Parallel prep tiles",
+        "hint": "Number of tiles whose non-GPU steps (OSM, mesh, masks, DSF/downloads, extract overlays) can run in parallel during a batch build while another tile uses the GPU. Downloads, conversions, Overpass queries, and mask threads still share their global slot caps so the machine and providers are not overloaded.",
+    },
     "check_tms_response": {
         "module": "IMG",
         "type": bool,
@@ -1218,6 +1226,7 @@ list_app_vars = [
     "skip_converts",
     "max_download_slots",
     "max_convert_slots",
+    "batch_cpu_workers",
     "check_tms_response",
     "http_timeout",
     "max_connect_retries",
@@ -1561,8 +1570,9 @@ app_settings_sections = (
     )),
     ("Downloads", (
         (None, ("overpass_server_choice", "skip_downloads", "skip_converts",
-                "max_download_slots", "max_convert_slots", "check_tms_response",
-                "http_timeout", "max_connect_retries", "max_baddata_retries")),
+                "max_download_slots", "max_convert_slots", "batch_cpu_workers",
+                "check_tms_response", "http_timeout", "max_connect_retries",
+                "max_baddata_retries")),
     )),
     ("Overlays", (
         (None, ("ovl_exclude_pol", "ovl_exclude_net", "overlay_tensorrt")),

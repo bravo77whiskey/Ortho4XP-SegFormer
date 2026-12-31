@@ -843,6 +843,13 @@ class Ortho4XP_GUI(tk.Tk):
             self.panel.refresh()
         except Exception as e:
             _LOGGER.exception(e)
+        ew = getattr(self, "earth_window", None)
+        if ew is not None:
+            try:
+                if ew.winfo_exists():
+                    ew.sync_build_progress(self.panel.snap)
+            except Exception:
+                pass
         self.callback_console = self.after(100, self.console_update)
 
     def pgrb_update(self):
@@ -2847,6 +2854,8 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
         # Constants/Variable
         self.dico_tiles_todo = {}
         self.dico_tiles_done = {}
+        self.dico_tiles_progress = {}
+        self._last_progress_sig = None
         self.v_ = {}
         for item in self.list_del_ckbtn + self.list_do_ckbtn:
             self.v_[item] = tk.IntVar()
@@ -2986,6 +2995,24 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
             **THEME.muted_label_options(),
             justify=LEFT
         ).grid(row=row, column=0, padx=0, pady=5, sticky=N + S + E + W)
+        row += 1
+        # Live batch phase legend
+        legend = tk.Frame(self.frame_left, **THEME.frame_options())
+        legend.grid(row=row, column=0, padx=4, pady=(0, 4), sticky=W + E)
+        for swatch, label in (
+            ("#2ea8ff", "CPU"),
+            ("#f0a830", "Wait"),
+            ("#c76bff", "GPU"),
+            ("#38c958", "Done"),
+        ):
+            tk.Label(
+                legend, text="■", fg=swatch, bg=THEME.palette()["background"],
+                font=THEME.SMALL_FONT,
+            ).pack(side=LEFT)
+            tk.Label(
+                legend, text=label + " ", font=THEME.SMALL_FONT,
+                **THEME.muted_label_options(),
+            ).pack(side=LEFT)
         row += 1
         # Refresh window
         ttk.Button(
@@ -3134,8 +3161,81 @@ class Ortho4XP_Earth_Preview(tk.Toplevel):
 
     def refresh(self):
         self.set_working_dir()
+        self.clear_build_progress()
         self.threaded_preview()
         return
+
+    _PHASE_STYLES = {
+        "cpu": ("#2ea8ff", "gray25", 2),
+        "waiting": ("#f0a830", "gray25", 2),
+        "gpu": ("#c76bff", "gray50", 3),
+        "done": ("#38c958", "gray12", 2),
+        "skipped": ("#38c958", "gray12", 1),
+        "issues": ("#ff8c00", "gray25", 2),
+        "failed": ("#ff3b30", "gray25", 3),
+        "stopped": ("#f0a830", "gray12", 2),
+    }
+
+    def clear_build_progress(self):
+        """Remove all live batch-phase highlights from the Earth map."""
+        for objid in self.dico_tiles_progress.values():
+            try:
+                self.canvas.delete(objid)
+            except Exception:
+                pass
+        self.dico_tiles_progress.clear()
+        self._last_progress_sig = None
+
+    def sync_build_progress(self, snap):
+        """Paint live per-tile build phases (CPU / Waiting / GPU / Done) on the map."""
+        run = (snap or {}).get("run")
+        if run is None:
+            if self.dico_tiles_progress:
+                self.clear_build_progress()
+            return
+        wanted = {}
+        for tile in run.get("tiles") or ():
+            coord = (int(tile["lat"]), int(tile["lon"]))
+            phase = tile.get("phase") or tile.get("state")
+            if phase in self._PHASE_STYLES:
+                wanted[coord] = phase
+        sig = (run.get("started"), tuple(sorted(wanted.items())))
+        if sig == self._last_progress_sig:
+            return
+        self._last_progress_sig = sig
+
+        for coord in list(self.dico_tiles_progress):
+            if coord not in wanted:
+                try:
+                    self.canvas.delete(self.dico_tiles_progress.pop(coord))
+                except Exception:
+                    self.dico_tiles_progress.pop(coord, None)
+
+        for coord, phase in wanted.items():
+            color, stipple, width = self._PHASE_STYLES[phase]
+            if phase in ("done", "skipped", "issues") and coord in self.dico_tiles_todo:
+                try:
+                    self.canvas.delete(self.dico_tiles_todo.pop(coord))
+                except Exception:
+                    self.dico_tiles_todo.pop(coord, None)
+            if coord in self.dico_tiles_progress:
+                try:
+                    self.canvas.delete(self.dico_tiles_progress[coord])
+                except Exception:
+                    pass
+            lat, lon = coord
+            [x0, y0] = GEO.wgs84_to_pix(lat + 1, lon, self.earthzl)
+            [x1, y1] = GEO.wgs84_to_pix(lat, lon + 1, self.earthzl)
+            if not OsX:
+                self.dico_tiles_progress[coord] = self.canvas.create_rectangle(
+                    x0 + 1, y0 + 1, x1 - 1, y1 - 1,
+                    fill=color, outline=color, width=width, stipple=stipple,
+                )
+            else:
+                self.dico_tiles_progress[coord] = self.canvas.create_rectangle(
+                    x0 + 2, y0 + 2, x1 - 2, y1 - 2,
+                    outline=color, width=width,
+                )
 
     def threaded_preview(self):
         threading.Thread(

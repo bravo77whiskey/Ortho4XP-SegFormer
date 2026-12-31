@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import struct
+import threading
 import time
 
 import O4_File_Names as FNAMES
@@ -104,21 +105,23 @@ def _reference_year(tile):
 
 
 _server_years = None
+_server_years_lock = threading.Lock()
 
 
 def server_years():
     """Sentinel-2 cloudless years the EOX server publishes, or None when it can't be reached."""
     global _server_years
-    if _server_years is None:
-        try:
-            r = IMG.requests.get(REF_CAPABILITIES, headers=IMG.request_headers_generic, timeout=30)
-            r.raise_for_status()
-            _server_years = sorted({int(y) for y in re.findall(
-                r"<ows:Identifier>s2cloudless-(\d{4})_3857<", r.text)})
-        except Exception as e:
-            UI.vprint(1, f"   Could not read the Sentinel-2 years from the EOX server ({e}).")
-            return None
-    return _server_years
+    with _server_years_lock:
+        if _server_years is None:
+            try:
+                r = IMG.requests.get(REF_CAPABILITIES, headers=IMG.request_headers_generic, timeout=30)
+                r.raise_for_status()
+                _server_years = sorted({int(y) for y in re.findall(
+                    r"<ows:Identifier>s2cloudless-(\d{4})_3857<", r.text)})
+            except Exception as e:
+                UI.vprint(1, f"   Could not read the Sentinel-2 years from the EOX server ({e}).")
+                return None
+        return _server_years
 
 
 def check_year(year):
@@ -140,12 +143,13 @@ def _reference_provider(tile):
     """
     year = _reference_year(tile)
     code = f"{REF_PROVIDER}{year}"
-    if code not in IMG.providers_dict:
-        base = IMG.providers_dict[REF_PROVIDER]
-        prov = dict(base)
-        prov["code"] = code
-        prov["url_template"] = re.sub(r"s2cloudless-\d{4}_", f"s2cloudless-{year}_", base["url_template"])
-        IMG.providers_dict[code] = prov
+    with IMG._providers_lock:
+        if code not in IMG.providers_dict:
+            base = IMG.providers_dict[REF_PROVIDER]
+            prov = dict(base)
+            prov["code"] = code
+            prov["url_template"] = re.sub(r"s2cloudless-\d{4}_", f"s2cloudless-{year}_", base["url_template"])
+            IMG.providers_dict[code] = prov
     return code
 
 
@@ -166,6 +170,7 @@ def dds_mark(path):
 # Re-encoding a BC1 texture adds ~6% to its compression error, far cheaper
 # than downloading the whole tile again.
 _from_dds = {}
+_from_dds_lock = threading.Lock()
 
 
 def correction_reason(tile, attrs, dds_path, correct, fill):
@@ -175,7 +180,7 @@ def correction_reason(tile, attrs, dds_path, correct, fill):
     correction alone, nor a corrected one by cloud removal alone.  A texture
     with its colours kept does not depend on the correction's version or year.
     """
-    if not _eligible(attrs):
+    if not _eligible(attrs, tile):
         return None
     mark = dds_mark(dds_path)
     if mark is None:
@@ -202,7 +207,8 @@ def _provider_colours(dds_path):
 def _use_existing_dds_if_needed(tile, attrs, dds_path):
     """Work from the DDS when the orthophoto is gone and the DDS still has the provider's colours."""
     if _provider_colours(dds_path) and not os.path.isfile(_jpeg_path(tile, *attrs)):
-        _from_dds[(tile.build_dir, tuple(attrs))] = dds_path
+        with _from_dds_lock:
+            _from_dds[(tile.build_dir, tuple(attrs))] = dds_path
         return True
     return False
 
@@ -219,7 +225,8 @@ def rebuild_reason(tile, attrs, dds_path):
 
 def uses_existing_dds(tile, attrs):
     """True when this texture is corrected from its DDS: nothing to download or convert normally."""
-    return bool(_from_dds) and (tile.build_dir, tuple(attrs)) in _from_dds
+    with _from_dds_lock:
+        return bool(_from_dds) and (tile.build_dir, tuple(attrs)) in _from_dds
 
 
 def has_source(tile, attrs):
@@ -229,8 +236,9 @@ def has_source(tile, attrs):
 
 def forget(tile):
     """Drop the tile's correct-from-DDS records."""
-    for key in [k for k in _from_dds if k[0] == tile.build_dir]:
-        del _from_dds[key]
+    with _from_dds_lock:
+        for key in [k for k in _from_dds if k[0] == tile.build_dir]:
+            del _from_dds[key]
 
 
 def tile_textures(tile):
@@ -266,6 +274,11 @@ def plan_tile(tile, correct, fill):
     todo = []
     for attrs, dds in tile_textures(tile) or []:
         if not os.path.isfile(dds):
+            # Step 3 in a pipelined batch defers DDS conversion of eligible
+            # textures to the GPU colour step so they are never converted twice.
+            if _eligible(attrs, tile):
+                reason = "not colour-corrected yet" if correct else "clouds not removed yet"
+                todo.append((attrs, reason, not os.path.isfile(_jpeg_path(tile, *attrs))))
             continue
         reason = correction_reason(tile, attrs, dds, correct, fill)
         if reason:
@@ -274,12 +287,45 @@ def plan_tile(tile, correct, fill):
     return todo
 
 
-def _eligible(attrs):
+def is_eligible(attrs, tile=None):
+    """True when ``attrs`` can be processed by the Sentinel-2 colour worker."""
+    return _eligible(attrs, tile)
+
+
+def _eligible(attrs, tile=None):
     tx, ty, zl, prov = attrs
+    local_combined = IMG.local_combined_providers(tile)
     return (zl >= REF_ZL and prov in IMG.providers_dict
-            and prov not in IMG.local_combined_providers_dict
+            and prov not in local_combined
             and IMG.providers_dict[prov].get("color_filters", "none") == "none"
             and prov != REF_PROVIDER)
+
+
+def prefetch_references(tile, texture_attrs):
+    """Download the EOX Sentinel-2 reference JPEGs ahead of the GPU colour pass.
+
+    Pure network work; safe to run on a CPU/network prep worker so the GPU lane
+    does not stall waiting on EOX downloads.
+    """
+    groups = {}
+    for attrs in texture_attrs:
+        if _eligible(attrs, tile):
+            groups.setdefault((attrs[3], attrs[2]), set()).add((attrs[0], attrs[1]))
+    if not groups:
+        return
+    try:
+        year = _reference_year(tile)
+        ok, _msg = check_year(year)
+        if ok is False:
+            return
+        ref_prov = _reference_provider(tile)
+        for (_prov, zl), tex in sorted(groups.items()):
+            for (rtx, rty) in _reference_textures(zl, tex):
+                if UI.red_flag:
+                    return
+                IMG.build_jpeg_ortho(tile, rtx, rty, REF_ZL, ref_prov)
+    except Exception as exc:
+        UI.vprint(2, f"   Reference prefetch skipped ({exc}).")
 
 
 def _dds_path(tile, tx, ty, zl, prov):
@@ -340,7 +386,7 @@ def run(tile, texture_attrs, workers=4, correct=None, fill=None, dds_current=Fal
     groups = {}
     modes = {}
     for attrs in texture_attrs:
-        if _eligible(attrs):
+        if _eligible(attrs, tile):
             groups.setdefault((attrs[3], attrs[2]), set()).add((attrs[0], attrs[1]))
             modes[tuple(attrs)] = texture_mode(_dds_path(tile, *attrs), correct, fill)
     if not groups:
@@ -376,11 +422,16 @@ def run(tile, texture_attrs, workers=4, correct=None, fill=None, dds_current=Fal
                 if UI.red_flag:
                     return set()
             alt = FILL_PROVIDERS.get(prov)
+            with _from_dds_lock:
+                tex_sources = [
+                    [tx, ty, _from_dds.get((tile.build_dir, (tx, ty, zl, prov)))
+                     or _jpeg_path(tile, tx, ty, zl, prov)]
+                    for (tx, ty) in sorted(tex)
+                ]
             jobs.append({
                 "id": f"{prov}_{zl}", "provider": prov, "zl": zl, "lat": tile.lat + 0.5,
                 "year": year,
-                "textures": [[tx, ty, _from_dds.get((tile.build_dir, (tx, ty, zl, prov)))
-                              or _jpeg_path(tile, tx, ty, zl, prov)] for (tx, ty) in sorted(tex)],
+                "textures": tex_sources,
                 "reference": refs,
                 "clouds": alt in IMG.providers_dict and any(
                     modes[(tx, ty, zl, prov)][1] for (tx, ty) in tex),

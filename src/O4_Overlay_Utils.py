@@ -59,9 +59,8 @@ def find_source_dsf(lat, lon):
 
 ################################################################################
 def build_overlay(lat, lon):
-    if UI.is_working:
+    if not UI.enter_step(reset_red_flag=False):
         return 0
-    UI.is_working = 1
     timer = time.time()
     UI.logprint("Step 4 for tile lat=", lat, ", lon=", lon, ": starting.")
     UI.vprint(
@@ -78,8 +77,19 @@ def build_overlay(lat, lon):
             report,
         )
         return 0
+    tile_tmp_dir = os.path.join(
+        FNAMES.Tmp_dir, "ovl_" + FNAMES.short_latlon(lat, lon)
+    )
+    os.makedirs(tile_tmp_dir, exist_ok=True)
+    try:
+        return _build_overlay_in_dir(lat, lon, file_to_sniff, tile_tmp_dir, timer)
+    finally:
+        shutil.rmtree(tile_tmp_dir, ignore_errors=True)
+
+
+def _build_overlay_in_dir(lat, lon, file_to_sniff, tile_tmp_dir, timer):
     file_to_sniff_loc = os.path.join(
-        FNAMES.Tmp_dir, FNAMES.short_latlon(lat, lon) + ".dsf"
+        tile_tmp_dir, FNAMES.short_latlon(lat, lon) + ".dsf"
     )
     UI.vprint(1, "-> Making a copy of the original overlay DSF in tmp dir")
     try:
@@ -96,7 +106,7 @@ def build_overlay(lat, lon):
     if dsfid == "7z":
         UI.vprint(1, "-> The original DSF is a 7z archive, uncompressing...")
         os.replace(file_to_sniff_loc, file_to_sniff_loc + ".7z")
-        subprocess.run([unzip_cmd, "e", f"-o{FNAMES.Tmp_dir}", f"{file_to_sniff_loc}.7z"],
+        subprocess.run([unzip_cmd, "e", f"-o{tile_tmp_dir}", f"{file_to_sniff_loc}.7z"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
                        creationflags=_CREATE_NO_WINDOW)
         os.remove(file_to_sniff_loc + ".7z")
@@ -106,7 +116,7 @@ def build_overlay(lat, lon):
         " -dsf2text ".strip(),
         file_to_sniff_loc,
         os.path.join(
-            FNAMES.Tmp_dir, FNAMES.short_latlon(lat, lon) + "_tmp_dsf.txt"
+            tile_tmp_dir, FNAMES.short_latlon(lat, lon) + "_tmp_dsf.txt"
         ),
     ]
     fingers_crossed = subprocess.Popen(
@@ -130,13 +140,13 @@ def build_overlay(lat, lon):
     UI.vprint(1, "-> Selecting overlays for copy/paste")
     f = open(
         os.path.join(
-            FNAMES.Tmp_dir, FNAMES.short_latlon(lat, lon) + "_tmp_dsf.txt"
+            tile_tmp_dir, FNAMES.short_latlon(lat, lon) + "_tmp_dsf.txt"
         ),
         "r",
     )
     g = open(
         os.path.join(
-            FNAMES.Tmp_dir,
+            tile_tmp_dir,
             FNAMES.short_latlon(lat, lon) + "_tmp_dsf_without_mesh.txt",
         ),
         "w",
@@ -207,11 +217,11 @@ def build_overlay(lat, lon):
         dsftool_cmd.strip(),
         " -text2dsf ".strip(),
         os.path.join(
-            FNAMES.Tmp_dir,
+            tile_tmp_dir,
             FNAMES.short_latlon(lat, lon) + "_tmp_dsf_without_mesh.txt",
         ),
         os.path.join(
-            FNAMES.Tmp_dir,
+            tile_tmp_dir,
             FNAMES.short_latlon(lat, lon) + "_tmp_dsf_without_mesh.dsf",
         ),
     ]
@@ -245,43 +255,10 @@ def build_overlay(lat, lon):
             return 0
     shutil.copy(
         os.path.join(
-            FNAMES.Tmp_dir,
+            tile_tmp_dir,
             FNAMES.short_latlon(lat, lon) + "_tmp_dsf_without_mesh.dsf",
         ),
         os.path.join(dest_dir, FNAMES.short_latlon(lat, lon) + ".dsf"),
     )
-    os.remove(
-        os.path.join(
-            FNAMES.Tmp_dir,
-            FNAMES.short_latlon(lat, lon) + "_tmp_dsf_without_mesh.dsf",
-        )
-    )
-    os.remove(
-        os.path.join(
-            FNAMES.Tmp_dir,
-            FNAMES.short_latlon(lat, lon) + "_tmp_dsf_without_mesh.txt",
-        )
-    )
-    os.remove(
-        os.path.join(
-            FNAMES.Tmp_dir, FNAMES.short_latlon(lat, lon) + "_tmp_dsf.txt"
-        )
-    )
-    os.remove(file_to_sniff_loc)
-    try:
-        os.remove(
-            os.path.join(
-                FNAMES.Tmp_dir,
-                FNAMES.short_latlon(lat, lon) + "_tmp_dsf.txt.elevation.raw",
-            )
-        )
-        os.remove(
-            os.path.join(
-                FNAMES.Tmp_dir,
-                FNAMES.short_latlon(lat, lon) + "_tmp_dsf.txt.sea_level.raw",
-            )
-        )
-    except:
-        pass
     UI.timings_and_bottom_line(timer)
     return 1

@@ -147,6 +147,89 @@ class PanelTest(unittest.TestCase):
         self.assertTrue(labels[0].endswith("wait for the build to end"))
         self.assertEqual(self.panel.menu.entrycget(0, "state"), "disabled")
 
+    def test_parallel_lanes_waiting_and_active_first_order(self):
+        PROG.begin_run([(22, 112), (22, 113), (22, 114)], ["dsf", "bld_overlay"])
+        PROG.set_lane_config(prep_workers=3)
+        with PROG.step(22, 112, "dsf") as s:
+            s.result(1)
+        PROG.set_waiting(22, 112, "bld_overlay", "GPU")
+        with PROG.step(22, 113, "bld_overlay"):
+            with PROG.step(22, 114, "dsf"):
+                PROG.items(part="Download", done=10, total=40)
+                self._draw()
+                tree = self.panel.tree
+                # Active first: GPU tile (+22+113), then CPU tile (+22+114), then WAITING (+22+112).
+                self.assertEqual(
+                    tree.get_children("run"),
+                    ("t:+22+113", "t:+22+114", "t:+22+112"),
+                )
+                # Waiting tile stays collapsed and shows its wait reason.
+                self.assertFalse(tree.item("t:+22+112", "open"))
+                self.assertIn("waiting: GPU", tree.item("t:+22+112", "values")[0])
+                # Running tile shows compact inline progress.
+                self.assertIn("↓10/40", tree.item("t:+22+114", "values")[0])
+                # Active lanes strip is visible with GPU & CPU rows.
+                self.assertTrue(bool(self.panel.lanes_frame.winfo_children()))
+                # Clicking / focusing a lane chip selects the step and filters the log.
+                self.panel.focus_step("+22+113", "bld_overlay")
+                self.assertEqual(tree.selection(), ("s:+22+113:bld_overlay",))
+                self.assertEqual(self.panel.filter, ("+22+113", "bld_overlay"))
+                # Turning Active first off restores batch order.
+                self.panel.active_first_var.set(False)
+                self.panel._on_sort_toggle()
+                self.assertEqual(
+                    tree.get_children("run"),
+                    ("t:+22+112", "t:+22+113", "t:+22+114"),
+                )
+
+
+class EarthMapPhaseTest(unittest.TestCase):
+    def test_sync_build_progress_paints_phases_and_clears_done_todo(self):
+        import O4_GUI_Utils as GUI
+
+        ew = GUI.Ortho4XP_Earth_Preview.__new__(GUI.Ortho4XP_Earth_Preview)
+        ew.earthzl = 6
+        ew.dico_tiles_todo = {(22, 112): "todo_112", (22, 113): "todo_113"}
+        ew.dico_tiles_progress = {}
+        ew._last_progress_sig = None
+        deleted = []
+        created = []
+
+        class _FakeCanvas:
+            def delete(self, obj_id):
+                deleted.append(obj_id)
+
+            def create_rectangle(self, *coords, **kwargs):
+                rec_id = f"rect_{len(created)}"
+                created.append((rec_id, kwargs))
+                return rec_id
+
+        ew.canvas = _FakeCanvas()
+        snap = {
+            "run": {
+                "started": 123.0,
+                "tiles": [
+                    {"lat": 22, "lon": 112, "state": PROG.DONE, "phase": "done"},
+                    {"lat": 22, "lon": 113, "state": PROG.RUNNING, "phase": "gpu"},
+                    {"lat": 22, "lon": 114, "state": PROG.WAITING, "phase": "waiting"},
+                    {"lat": 22, "lon": 115, "state": PROG.RUNNING, "phase": "cpu"},
+                ],
+            }
+        }
+        ew.sync_build_progress(snap)
+        self.assertNotIn((22, 112), ew.dico_tiles_todo)
+        self.assertIn("todo_112", deleted)
+        self.assertIn((22, 113), ew.dico_tiles_todo)
+        self.assertEqual(set(ew.dico_tiles_progress), {(22, 112), (22, 113), (22, 114), (22, 115)})
+        colors = {kw.get("outline") for _id, kw in created}
+        self.assertEqual(colors, {"#38c958", "#c76bff", "#f0a830", "#2ea8ff"})
+        # Calling again with identical snapshot is a no-op.
+        count_before = len(created)
+        ew.sync_build_progress(snap)
+        self.assertEqual(len(created), count_before)
+        ew.clear_build_progress()
+        self.assertEqual(ew.dico_tiles_progress, {})
+
 
 class FormatTest(unittest.TestCase):
     def test_bars_and_prefixes(self):

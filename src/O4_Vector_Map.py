@@ -37,14 +37,12 @@ def empty_airport_data():
 
 ################################################################################
 def build_poly_file(tile):
-    if UI.is_working:
+    if not UI.enter_step():
         return 0
-    UI.is_working = 1
-    UI.red_flag = 0
     # in case that was forgotten by the user
     tile.iterate = 0
-    # update the lat/lon scaling factor in VECT
-    VECT.scalx = cos((tile.lat + 0.5) * pi / 180)
+    # update the lat/lon scaling factor in VECT (thread-local in batch builds)
+    VECT.set_scalx(cos((tile.lat + 0.5) * pi / 180))
     # Let's go !
     UI.logprint(
         "Step 1 for tile lat=", tile.lat, ", lon=", tile.lon, ": starting."

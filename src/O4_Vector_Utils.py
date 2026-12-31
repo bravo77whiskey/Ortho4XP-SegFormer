@@ -1,4 +1,5 @@
 from math import ceil, sqrt, atan2
+import threading
 import numpy
 from shapely import geometry, affinity
 from shapely import ops
@@ -14,8 +15,23 @@ import O4_Geo_Utils as GEO
 # simple potentially have different scales.
 scalx = 1
 scaly = 1
+_tls = threading.local()
 # These parameters are meant to be updated at runtime by the program, typically
-# with scaly=1 and scalx=cos(lat*pi/180).
+# with scaly=1 and scalx=cos(lat*pi/180). Parallel batch threads set scalx per
+# thread via set_scalx() so tiles at different latitudes never clobber one another.
+
+
+def set_scalx(value):
+    """Set the horizontal metric scale for the calling thread (and fallback global)."""
+    global scalx
+    _tls.scalx = value
+    if not UI.in_batch():
+        scalx = value
+
+
+def get_scalx():
+    """Return this thread's horizontal metric scale, falling back to module scalx."""
+    return getattr(_tls, "scalx", scalx)
 
 
 # The first class we introduce is a vector map: this is simply a set of nodes
@@ -975,15 +991,16 @@ def bd_point(coord):
 
 ################################################################################
 def length_in_meters(way_or_geometry):
+    sx = get_scalx()
     if isinstance(way_or_geometry, numpy.ndarray):
         return (
             affinity.scale(
-                geometry.LineString(way_or_geometry), scalx, 1
+                geometry.LineString(way_or_geometry), sx, 1
             ).length
             * GEO.lat_to_m
         )
     else:
-        return affinity.scale(way_or_geometry, scalx, 1).length * GEO.lat_to_m
+        return affinity.scale(way_or_geometry, sx, 1).length * GEO.lat_to_m
 
 
 ################################################################################
@@ -1000,13 +1017,14 @@ def improved_buffer(
     simplify_length,
     show_progress=False,
 ):
+    sx = get_scalx()
     buffer_width *= GEO.m_to_lat
     separation_width *= GEO.m_to_lat
     simplify_length *= GEO.m_to_lat
     if show_progress:
         UI.progress_bar(1, 0)
     input_geometry = affinity.affine_transform(
-        input_geometry, [scalx, 0, 0, 1, 0, 0]
+        input_geometry, [sx, 0, 0, 1, 0, 0]
     )
     output_geometry = input_geometry.buffer(
         buffer_width + separation_width,
@@ -1032,7 +1050,7 @@ def improved_buffer(
     if UI.red_flag:
         return geometry.Polygon()
     output_geometry = affinity.affine_transform(
-        output_geometry, [1 / scalx, 0, 0, 1, 0, 0]
+        output_geometry, [1 / sx, 0, 0, 1, 0, 0]
     )
     return output_geometry
 
@@ -1047,13 +1065,14 @@ def weighted_normals(way, side="left"):  # normalized in the given metric
     N = len(way)
     if N < 2:
         return numpy.zeros(N)
+    sx = get_scalx()
     sign = (
-        numpy.array([[-1 / scalx, 1]])
+        numpy.array([[-1 / sx, 1]])
         if side == "left"
-        else numpy.array([[1 / scalx, -1]])
+        else numpy.array([[1 / sx, -1]])
     )
     tg = way[1:] - way[:-1]
-    tg[:, 0] *= scalx
+    tg[:, 0] *= sx
     tg = tg / (1e-6 + numpy.linalg.norm(tg, axis=1)).reshape(N - 1, 1)
     tg = numpy.vstack([tg, tg[-1]])
     if N > 2:
@@ -1087,13 +1106,14 @@ def buffer_simple_way(way, width):  # width assumed in meter
 
 ################################################################################
 def refine_way(way, max_length):  # max_length assumed in meter
+    sx = get_scalx()
     new_way = []
     for i in range(len(way) - 1):
         new_way.append(way[i])
         ins = int(
             sqrt(
                 numpy.sum(
-                    (way[i] - way[i + 1]) ** 2 * numpy.array([[scalx ** 2, 1]])
+                    (way[i] - way[i + 1]) ** 2 * numpy.array([[sx ** 2, 1]])
                 )
             )
             * GEO.lat_to_m
@@ -1116,8 +1136,9 @@ def refine_way(way, max_length):  # max_length assumed in meter
 
 ################################################################################
 def least_square_fit_altitude_along_way(way, steps, dem, weights=False):
+    sx = get_scalx()
     linestring = affinity.affine_transform(
-        geometry.LineString(way), [scalx, 0, 0, 1, 0, 0]
+        geometry.LineString(way), [sx, 0, 0, 1, 0, 0]
     )
     tmp = dem.alt_vec(
         numpy.array(
@@ -1127,7 +1148,7 @@ def least_square_fit_altitude_along_way(way, steps, dem, weights=False):
                     for x in numpy.arange(steps + 1) / steps
                 ]
             ).coords
-            * numpy.array([1 / scalx, 1])
+            * numpy.array([1 / sx, 1])
         )
     )
     if not weights:
@@ -1188,7 +1209,7 @@ def weighted_alt(node, alt_idx, alt_dico, dem):
     eps2 = 0.0003
     alti = 0
     weights = 0
-    (x, y) = (node[0] * scalx, node[1])
+    (x, y) = (node[0] * get_scalx(), node[1])
     pt = geometry.Point((x, y))
     for idx in alt_idx.intersection((x - eps1, y - eps1, x + eps1, y + eps1)):
         (linestring, leastsquarefit, width) = alt_dico[idx]
@@ -1214,7 +1235,8 @@ def weighted_alt(node, alt_idx, alt_dico, dem):
 
 ################################################################################
 def min_bounding_rectangle(pol):
-    pol = affinity.affine_transform(pol, [scalx, 0, 0, 1, 0, 0]).convex_hull
+    sx = get_scalx()
+    pol = affinity.affine_transform(pol, [sx, 0, 0, 1, 0, 0]).convex_hull
     way = numpy.array(pol.exterior.coords)
     edges = way[1:] - way[:-1]
     min_area = 9999
@@ -1235,7 +1257,7 @@ def min_bounding_rectangle(pol):
             origin=tuple(way[i]),
             use_radians=True,
         ),
-        [1 / scalx, 0, 0, 1, 0, 0],
+        [1 / sx, 0, 0, 1, 0, 0],
     )
 
 

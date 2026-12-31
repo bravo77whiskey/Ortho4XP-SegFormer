@@ -266,5 +266,36 @@ class VersionTest(unittest.TestCase):
         self.assertGreaterEqual(PROG.version(), v + 3)
 
 
+class WaitingAndLanesTest(unittest.TestCase):
+    def setUp(self):
+        PROG.is_stopped = lambda: False
+        PROG.begin_run([(22, 112), (22, 113), (22, 114)], ["dsf", "bld_overlay", "grass_overlay"])
+        PROG.set_lane_config(prep_workers=3)
+
+    def test_waiting_state_phase_and_lane_summary(self):
+        with PROG.step(22, 112, "dsf") as s:
+            s.result(1)
+        PROG.set_waiting(22, 112, "bld_overlay", "GPU")
+        snap = PROG.snapshot()
+        t0 = _tile(snap, "+22+112")
+        self.assertEqual(t0["state"], PROG.WAITING)
+        self.assertEqual(t0["phase"], PROG.WAITING)
+        self.assertEqual(t0["wait_reason"], "GPU")
+        self.assertEqual(snap["run"]["lanes"]["gpu_waiting"], 1)
+        self.assertEqual(snap["run"]["lanes"]["prep_capacity"], 3)
+
+        with PROG.step(22, 112, "bld_overlay"):
+            with PROG.step(22, 113, "dsf"):
+                with PROG.step(22, 114, "grass_overlay", lane="post"):
+                    snap = PROG.snapshot()
+        self.assertEqual(_tile(snap, "+22+112")["phase"], "gpu")
+        self.assertEqual(_tile(snap, "+22+113")["phase"], "cpu")
+        self.assertEqual(_tile(snap, "+22+114")["phase"], "cpu")
+        lanes = snap["run"]["lanes"]
+        self.assertEqual([x["tile"] for x in lanes["gpu"]], ["+22+112"])
+        self.assertEqual([x["tile"] for x in lanes["cpu"]], ["+22+113"])
+        self.assertEqual([x["tile"] for x in lanes["post"]], ["+22+114"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import heapq
 import os
 import time
 import shutil
@@ -26,8 +27,46 @@ from O4_Parallel_Utils import parallel_launch, parallel_join
 
 max_download_slots = 1
 max_convert_slots = 4
+batch_cpu_workers = 3
 skip_downloads = False
 skip_converts = False
+
+_gate_lock = threading.Lock()
+_download_sem = None
+_download_sem_cap = None
+_convert_sem = None
+_convert_sem_cap = None
+
+
+def _download_gate(cap):
+    """Global semaphore capping concurrent orthophoto downloads across parallel tiles."""
+    global _download_sem, _download_sem_cap
+    cap = max(1, int(cap))
+    with _gate_lock:
+        if _download_sem is None or _download_sem_cap != cap:
+            _download_sem = threading.BoundedSemaphore(cap)
+            _download_sem_cap = cap
+        return _download_sem
+
+
+def _convert_gate(cap=None):
+    """Global semaphore capping concurrent DDS conversions across parallel tiles."""
+    global _convert_sem, _convert_sem_cap
+    cap = max(1, int(cap if cap is not None else max_convert_slots))
+    with _gate_lock:
+        if _convert_sem is None or _convert_sem_cap != cap:
+            _convert_sem = threading.BoundedSemaphore(cap)
+            _convert_sem_cap = cap
+        return _convert_sem
+
+
+def _convert_texture_gated(*args, **kwargs):
+    if UI.in_batch():
+        with _convert_gate():
+            if UI.red_flag:
+                return 0
+            return IMG.convert_texture(*args, **kwargs)
+    return IMG.convert_texture(*args, **kwargs)
 
 ################################################################################
 def _texture_name(attrs):
@@ -80,7 +119,16 @@ def download_textures(
 
         try:
             # A texture colour-corrected from its existing DDS needs no download.
-            ok = CCB.uses_existing_dds(tile, attrs) or IMG.build_jpeg_ortho(tile, *attrs)
+            if CCB.uses_existing_dds(tile, attrs):
+                ok = 1
+            elif UI.in_batch():
+                with _download_gate(worker_count):
+                    if UI.red_flag:
+                        interrupted = True
+                        return 0
+                    ok = IMG.build_jpeg_ortho(tile, *attrs)
+            else:
+                ok = IMG.build_jpeg_ortho(tile, *attrs)
         except Exception as err:
             UI.vprint(2, f"Download failed: {err}")
             ok = 0
@@ -455,10 +503,8 @@ def _airport_zones(tile):
 
 
 def build_tile(tile):
-    if UI.is_working:
+    if not UI.enter_step():
         return 0
-    UI.is_working = 1
-    UI.red_flag = False
     UI.logprint(
         "Step 3 for tile lat=", tile.lat, ", lon=", tile.lon, ": starting."
     )
@@ -548,7 +594,12 @@ def build_tile(tile):
     )
     # Colour correction fits the whole tile before anything is converted, so
     # the converters wait for the downloads instead of overlapping with them.
+    # In a pipelined batch (defer_color_to_gpu), Step 3 downloads orthophotos
+    # and Sentinel-2 references without touching the GPU, leaving conversion of
+    # eligible textures to the GPU lane's colour step so nothing converts twice.
     color_correction = not skip_downloads and not skip_converts and CCB.enabled(tile)
+    defer_color = color_correction and bool(getattr(tile, "defer_color_to_gpu", False))
+    deferred_textures = False
     build_dsf_thread.start()
     if not skip_downloads:
         download_thread.start()
@@ -562,7 +613,7 @@ def build_tile(tile):
             )
             dico_conv_progress = {"done": 0, "bar": 3}
             convert_workers = parallel_launch(
-                IMG.convert_texture,
+                _convert_texture_gated,
                 convert_queue,
                 max_convert_slots,
                 progress=dico_conv_progress,
@@ -583,21 +634,35 @@ def build_tile(tile):
             # the normal converter: if the correction failed they keep their DDS.
             keep_dds = {tuple(item[1:]) for item in pending
                         if CCB.uses_existing_dds(tile, tuple(item[1:]))}
-            # This is the work of the batch's Colour (and Clouds) steps: their
-            # rows run from here, and those steps finish whatever is left.
-            with PROG.ahead(tile.lat, tile.lon,
-                            tuple(step for step, on in
-                                  (("color", getattr(tile, "color_correction", False)),
-                                   ("clouds", getattr(tile, "color_fill_clouds", False))) if on)):
-                done = CCB.run(tile, [tuple(item[1:]) for item in pending], max_convert_slots)
-            pending = [item for item in pending
-                       if tuple(item[1:]) not in done and tuple(item[1:]) not in keep_dds]
+            if defer_color:
+                eligible = [item for item in pending if CCB.is_eligible(tuple(item[1:]), tile)]
+                deferred_textures = bool(eligible)
+                if eligible and not UI.red_flag:
+                    UI.vprint(
+                        1,
+                        f"-> Deferring {len(eligible)} texture(s) to the GPU colour step "
+                        "(prefetching Sentinel-2 reference).",
+                    )
+                    CCB.prefetch_references(tile, [tuple(item[1:]) for item in eligible])
+                pending = [item for item in pending
+                           if not CCB.is_eligible(tuple(item[1:]), tile)
+                           and tuple(item[1:]) not in keep_dds]
+            else:
+                # This is the work of the batch's Colour (and Clouds) steps: their
+                # rows run from here, and those steps finish whatever is left.
+                with PROG.ahead(tile.lat, tile.lon,
+                                tuple(step for step, on in
+                                      (("color", getattr(tile, "color_correction", False)),
+                                       ("clouds", getattr(tile, "color_fill_clouds", False))) if on)):
+                    done = CCB.run(tile, [tuple(item[1:]) for item in pending], max_convert_slots)
+                pending = [item for item in pending
+                           if tuple(item[1:]) not in done and tuple(item[1:]) not in keep_dds]
             if pending and not UI.red_flag:
                 UI.vprint(1, "-> Converting", len(pending), "remaining texture(s) with",
                           max_convert_slots, "conversion workers.")
                 dico_conv_progress = {"done": 0, "bar": 3}
                 convert_workers = parallel_launch(
-                    IMG.convert_texture,
+                    _convert_texture_gated,
                     convert_queue,
                     max_convert_slots,
                     progress=dico_conv_progress,
@@ -613,7 +678,8 @@ def build_tile(tile):
                 UI.vprint(1, "DDS conversion process interrupted.")
             elif dico_conv_progress["done"] >= 1:
                 UI.vprint(1, " *DDS conversion of textures completed.")
-    _finalize_terrain_materials(tile)
+    if not deferred_textures:
+        _finalize_terrain_materials(tile)
     UI.vprint(1, " *Activating DSF file.")
     dsf_file_name = os.path.join(
         tile.build_dir,
@@ -700,11 +766,41 @@ def build_color(tile, correct, fill):
             if UI.red_flag:
                 return 0
         attrs_list = [attrs for attrs, _, _ in todo if CCB.has_source(tile, attrs)]
-        done = (CCB.run(tile, attrs_list, max_convert_slots, correct=correct, fill=fill, dds_current=True)
+        missing_before = {
+            attrs for attrs, _, _ in todo
+            if not os.path.isfile(CCB._dds_path(tile, *attrs))
+        }
+        done = (CCB.run(tile, attrs_list, max_convert_slots, correct=correct, fill=fill, dds_current=not missing_before)
                 if attrs_list else set())
         if UI.red_flag:
             return 0
         left = [attrs for attrs, _, _ in todo if attrs not in done]
+        # Any texture whose Step 3 conversion was deferred to here and that the
+        # colour worker could not convert still gets converted normally so the
+        # tile is never left missing a DDS.
+        fallback = [
+            attrs for attrs in left
+            if attrs in missing_before and not CCB.uses_existing_dds(tile, attrs)
+            and CCB.has_source(tile, attrs)
+        ]
+        if fallback and not UI.red_flag:
+            UI.vprint(
+                1,
+                f"-> Converting {len(fallback)} texture(s) without colour correction "
+                f"using {max_convert_slots} conversion workers.",
+            )
+            conv_q = queue.Queue()
+            dico_conv_progress = {"done": 0, "bar": 3}
+            workers = parallel_launch(
+                _convert_texture_gated, conv_q, max_convert_slots, progress=dico_conv_progress,
+            )
+            for attrs in fallback:
+                conv_q.put((tile, *attrs))
+            for _ in range(max_convert_slots):
+                conv_q.put("quit")
+            parallel_join(workers)
+        if missing_before and not UI.red_flag:
+            _finalize_terrain_materials(tile)
         if left:
             UI.lvprint(1, f"WARNING: {len(left)} texture(s) could not be done and keep "
                           "their current imagery; retry them from the progress panel.")
@@ -745,19 +841,39 @@ def build_all(tile):
 
 ################################################################################
 def _clear_todo_marker(lat, lon):
-    """Drop the red 'to do' square once a tile needs no further work."""
+    """Drop the red 'to do' square once a tile needs no further work (Tk-safe)."""
+    def _drop():
+        try:
+            ew = UI.gui.earth_window
+            if (lat, lon) in ew.dico_tiles_todo:
+                ew.canvas.delete(ew.dico_tiles_todo[(lat, lon)])
+                ew.dico_tiles_todo.pop((lat, lon), None)
+        except Exception:
+            pass
+
     try:
-        UI.gui.earth_window.canvas.delete(
-            UI.gui.earth_window.dico_tiles_todo[(lat, lon)]
-        )
-        UI.gui.earth_window.dico_tiles_todo.pop((lat, lon), None)
-    except:
+        gui = UI.gui
+        if gui is not None and hasattr(gui, "after"):
+            gui.after(0, _drop)
+        else:
+            _drop()
+    except Exception:
         pass
 
 ################################################################################
 def _batch_pipelining():
-    """Run a tile's overlays while the batch builds the next tile (O4_BATCH_PIPELINE=0: don't)."""
+    """Run tiles across parallel CPU/network and GPU lanes (O4_BATCH_PIPELINE=0: serial)."""
     return os.environ.get("O4_BATCH_PIPELINE", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _effective_prep_workers(num_tiles):
+    """How many parallel non-GPU prep workers to launch for a batch."""
+    raw = os.environ.get("O4_BATCH_CPU_WORKERS", "").strip()
+    try:
+        wanted = int(raw) if raw else int(batch_cpu_workers)
+    except ValueError:
+        wanted = int(batch_cpu_workers)
+    return max(1, min(wanted, max(1, int(num_tiles))))
 
 
 def _build_tile_overlays(tile, do_bld, do_veg, link, do_grass=False):
@@ -766,25 +882,60 @@ def _build_tile_overlays(tile, do_bld, do_veg, link, do_grass=False):
         _build_tile_overlays_tagged(tile, do_bld, do_veg, link, do_grass)
 
 
-def _build_tile_grass(tile):
+def _build_tile_grass(tile, lane=None):
     """The grass step of one tile; True when it finished."""
     lat, lon = tile.lat, tile.lon
     name = FNAMES.short_latlon(lat, lon)
     UI.lvprint(0, f"\nGrass overlay for {name} :\n--------\n")
     try:
-        PIPELINE.apply_tile_settings(tile, CFGVARS.list_grass_pipeline_vars)
-        with PROG.step(lat, lon, "grass_overlay"):
-            PIPELINE.process_grass_tile(lat, lon, tile.build_dir)
+        with PIPELINE.scoped_settings():
+            PIPELINE.apply_tile_settings(tile, CFGVARS.list_grass_pipeline_vars)
+            with PROG.step(lat, lon, "grass_overlay", lane=lane):
+                PIPELINE.process_grass_tile(lat, lon, tile.build_dir)
     except Exception as exc:
         UI.lvprint(0, f"[Overlay] Grass overlay failed for {name}: {exc}")
         return False
     return not UI.red_flag
 
 
-def _build_tile_overlays_tagged(tile, do_bld, do_veg, link, do_grass=False):
+def _run_tile_bld_veg(tile, do_bld, do_veg):
+    """Run building and/or vegetation overlays with thread-isolated settings."""
     lat, lon = tile.lat, tile.lon
     name = FNAMES.short_latlon(lat, lon)
     errors = {}
+    with PIPELINE.scoped_settings():
+        try:
+            if do_bld:
+                UI.lvprint(0, f"\nBuilding overlay for {name} :\n--------\n")
+                PIPELINE.apply_tile_settings(tile, CFGVARS.list_bld_pipeline_vars)
+            if do_veg:
+                UI.lvprint(0, f"\nVegetation overlay for {name} :\n--------\n")
+                PIPELINE.apply_tile_settings(tile, CFGVARS.list_veg_pipeline_vars)
+            errors = PIPELINE.process_overlays_tile(
+                lat, lon, tile.build_dir, do_bld=do_bld, do_veg=do_veg,
+            )
+        except Exception as exc:
+            UI.lvprint(0, f"[Overlay] Overlays failed for {name}: {exc}")
+            return None
+    if UI.red_flag:
+        return errors
+    if "bld" in errors:
+        done = errors["bld"] is None
+        if not done:
+            UI.lvprint(0, f"[Overlay] Building overlay failed for {name}: {errors['bld']}")
+        if done:
+            BSTATE.mark_done(lat, lon, "bld_overlay")
+    if "veg" in errors:
+        done = errors["veg"] is None
+        if not done:
+            UI.lvprint(0, f"[Overlay] Vegetation overlay failed for {name}: {errors['veg']}")
+        if done:
+            BSTATE.mark_done(lat, lon, "veg_overlay")
+    return errors
+
+
+def _build_tile_overlays_tagged(tile, do_bld, do_veg, link, do_grass=False):
+    lat, lon = tile.lat, tile.lon
     defer_ctx = (
         PIPELINE.defer_tile_cache_cleanup(lat, lon, do_bld=do_bld, do_veg=do_veg)
         if (do_grass and (do_bld or do_veg))
@@ -792,33 +943,9 @@ def _build_tile_overlays_tagged(tile, do_bld, do_veg, link, do_grass=False):
     )
     with defer_ctx:
         if do_bld or do_veg:
-            try:
-                if do_bld:
-                    UI.lvprint(0, f"\nBuilding overlay for {name} :\n--------\n")
-                    PIPELINE.apply_tile_settings(tile, CFGVARS.list_bld_pipeline_vars)
-                if do_veg:
-                    UI.lvprint(0, f"\nVegetation overlay for {name} :\n--------\n")
-                    PIPELINE.apply_tile_settings(tile, CFGVARS.list_veg_pipeline_vars)
-                errors = PIPELINE.process_overlays_tile(
-                    lat, lon, tile.build_dir, do_bld=do_bld, do_veg=do_veg,
-                )
-            except Exception as exc:
-                UI.lvprint(0, f"[Overlay] Overlays failed for {name}: {exc}")
+            errors = _run_tile_bld_veg(tile, do_bld, do_veg)
+            if errors is None or UI.red_flag:
                 return
-        if UI.red_flag:
-            return
-        if "bld" in errors:
-            done = errors["bld"] is None
-            if not done:
-                UI.lvprint(0, f"[Overlay] Building overlay failed for {name}: {errors['bld']}")
-            if done:
-                BSTATE.mark_done(lat, lon, "bld_overlay")
-        if "veg" in errors:
-            done = errors["veg"] is None
-            if not done:
-                UI.lvprint(0, f"[Overlay] Vegetation overlay failed for {name}: {errors['veg']}")
-            if done:
-                BSTATE.mark_done(lat, lon, "veg_overlay")
         # Grass after the overlays: it reuses the vegetation overlay's cached
         # class maps (and shared DSF/OSM sidecars) before cleanup runs.
         if do_grass:
@@ -834,14 +961,468 @@ def _build_tile_overlays_tagged(tile, do_bld, do_veg, link, do_grass=False):
     _clear_todo_marker(lat, lon)
 
 
-class _TileOverlays:
-    """One tile's overlays in a background thread while the batch builds the next tile.
+class _TileJob:
+    """Per-tile state owned by the parallel batch scheduler."""
 
-    The overlays are GPU and CPU work in their own processes; the next
-    tile's OSM, mesh, mask and DSF steps are mostly downloads and other CPU
-    work, so the two overlap well. Only one tile's overlays run at a time,
-    and they get their own copy of the tile settings.
+    def __init__(self, idx, lat, lon, base_tile, override_cfg, steps):
+        self.idx = idx
+        self.lat = int(lat)
+        self.lon = int(lon)
+        self.base_tile = base_tile
+        self.override_cfg = bool(override_cfg)
+        self.tile = None
+        self._load_lock = threading.Lock()
+        self.want = {
+            step: bool(wanted and not BSTATE.is_done(lat, lon, step))
+            for step, wanted in steps.items()
+        }
+        self.prep_steps = [
+            step for step in ("osm", "mesh", "mask", "dsf") if self.want[step]
+        ]
+        self.prep_pos = 0
+        self.prep_active = False
+        self.prep_done = not self.prep_steps
+        self.dsf_ran = self.want["dsf"]
+
+        self.ovl_pending = self.want["ovl"]
+        self.ovl_active = False
+        self.ovl_done = not self.want["ovl"]
+
+        self.gpu_steps = [
+            step for step in ("color", "clouds", "bld_overlay", "veg_overlay", "grass_overlay")
+            if self.want[step]
+        ]
+        self.has_gpu_work = bool(self.gpu_steps)
+        self.gpu_enqueued = False
+        self.gpu_done = not self.has_gpu_work
+
+        self.post_done = True
+        self.finalized = False
+
+    def ensure_tile_loaded(self, defer_color_to_gpu=True):
+        """Build an isolated Tile copy for this job and load its config once."""
+        with self._load_lock:
+            if self.tile is not None:
+                return self.tile
+            t = copy.copy(self.base_tile)
+            t.lat, t.lon = self.lat, self.lon
+            t.build_dir = FNAMES.build_dir(self.lat, self.lon, t.custom_build_dir)
+            t.dem = None
+            t.local_combined_providers_dict = None
+            if self.override_cfg:
+                t.read_from_config(use_global=True)
+            else:
+                t.read_from_config()
+            if self.want["osm"] or self.want["mesh"] or self.want["dsf"]:
+                t.make_dirs()
+            t.color_correction = self.want["color"]
+            t.color_fill_clouds = self.want["clouds"]
+            t.defer_color_to_gpu = bool(
+                defer_color_to_gpu and (self.want["color"] or self.want["clouds"])
+            )
+            self.tile = t
+            return t
+
+
+class _BatchScheduler:
+    """Multi-lane parallel batch scheduler: CPU/network prep pool + GPU lane + CPU post lane.
+
+    - Prep Pool (N workers): runs OSM, Mesh, Mask (waiting for any in-batch 3x3
+      neighbor meshes without ever deadlocking), DSF/downloads, and independent
+      Extract Overlays concurrently across tiles. Global semaphores keep
+      Overpass, downloads, conversions, and mask threads within configured caps.
+    - GPU Lane (1 worker): serializes GPU-heavy work (Colour/Clouds, Building +
+      Vegetation overlays, Height Relief, and uncached Grass) one tile at a time.
+    - Post-Overlay CPU Lane (1 worker): runs cached Grass overlay (pure CPU
+      after Vegetation succeeded) + deferred cache cleanup while the GPU lane
+      already moves on to the next tile.
     """
+
+    def __init__(self, base_tile, list_lat_lon, override_cfg, steps):
+        self.base_tile = base_tile
+        self.list_lat_lon = list(list_lat_lon)
+        self.override_cfg = bool(override_cfg)
+        self.steps = dict(steps)
+
+        self.jobs = []
+        self.jobs_by_coord = {}
+        self.mesh_done = {}
+
+        self.cond = threading.Condition()
+        self.gpu_heap = []          # (job.idx, job)
+        self.post_queue = queue.Queue()
+        self.prep_workers_alive = 0
+        self.gpu_finished = False
+        self.aborted = False
+
+        for idx, (lat, lon) in enumerate(self.list_lat_lon):
+            coord = (int(lat), int(lon))
+            if any(self.steps.values()) and all(
+                BSTATE.is_done(lat, lon, step)
+                for step, wanted in self.steps.items()
+                if wanted
+            ):
+                UI.vprint(
+                    1,
+                    "Skipping tile",
+                    FNAMES.short_latlon(lat, lon),
+                    "- nothing left to build for it in this batch.",
+                )
+                PROG.tile_skipped(lat, lon)
+                _clear_todo_marker(lat, lon)
+                self.mesh_done[coord] = True
+                continue
+            for step, wanted in self.steps.items():
+                if wanted and BSTATE.is_done(lat, lon, step):
+                    PROG.step_skipped(lat, lon, step)
+            job = _TileJob(idx, lat, lon, base_tile, override_cfg, self.steps)
+            self.jobs.append(job)
+            self.jobs_by_coord[coord] = job
+            self.mesh_done[coord] = not job.want["mesh"]
+
+            UI.vprint(
+                1,
+                "Dealing with tile ",
+                idx + 1,
+                "/",
+                len(self.list_lat_lon),
+                ":",
+                FNAMES.short_latlon(lat, lon),
+            )
+            UI.lvprint(1, "[Batch] Steps for this tile: " + ", ".join(
+                PROG.STEP_NAMES[step] for step, wanted in self.steps.items()
+                if wanted and not BSTATE.is_done(lat, lon, step)
+            ) + ".")
+
+            if job.prep_done:
+                if job.has_gpu_work:
+                    self._enqueue_gpu_locked(job)
+                elif job.ovl_done:
+                    self._maybe_finalize(job)
+
+    def _enqueue_gpu_locked(self, job):
+        if job.gpu_enqueued or not job.has_gpu_work:
+            return
+        job.gpu_enqueued = True
+        PROG.set_waiting(job.lat, job.lon, job.gpu_steps[0], "GPU")
+        heapq.heappush(self.gpu_heap, (job.idx, job))
+
+    def _unmet_neighbor_meshes_locked(self, job):
+        unmet = []
+        for dlat in (-1, 0, 1):
+            for dlon in (-1, 0, 1):
+                if dlat == 0 and dlon == 0:
+                    continue
+                nc = (job.lat + dlat, job.lon + dlon)
+                if nc in self.mesh_done and not self.mesh_done[nc]:
+                    unmet.append(nc)
+        return unmet
+
+    def _pick_prep_task_locked(self):
+        """Return (job, kind, step_key) or None when nothing is ready right now."""
+        # 1. Identify any urgent neighbor osm/mesh needed to unblock the earliest
+        #    tile waiting on neighbor meshes for Step 2.5 (mask).
+        urgent_coords = set()
+        for job in self.jobs:
+            if not job.prep_done and not job.prep_active:
+                nxt = job.prep_steps[job.prep_pos]
+                if nxt == "mask":
+                    unmet = self._unmet_neighbor_meshes_locked(job)
+                    if unmet:
+                        PROG.set_waiting(job.lat, job.lon, "mask", "neighbor mesh")
+                        if not urgent_coords:
+                            urgent_coords.update(unmet)
+                    else:
+                        PROG.clear_waiting(job.lat, job.lon, "mask")
+
+        if urgent_coords:
+            for job in self.jobs:
+                if (job.lat, job.lon) in urgent_coords and not job.prep_done and not job.prep_active:
+                    nxt = job.prep_steps[job.prep_pos]
+                    if nxt in ("osm", "mesh"):
+                        job.prep_active = True
+                        return job, "prep", nxt
+
+        # 2. Earliest tile with a ready sequential prep step (osm/mesh/mask/dsf).
+        for job in self.jobs:
+            if not job.prep_done and not job.prep_active:
+                nxt = job.prep_steps[job.prep_pos]
+                if nxt == "mask" and self._unmet_neighbor_meshes_locked(job):
+                    continue
+                job.prep_active = True
+                return job, "prep", nxt
+
+        # 3. Earliest tile with an independent Extract Overlays (ovl) step.
+        for job in self.jobs:
+            if job.ovl_pending and not job.ovl_active:
+                job.ovl_active = True
+                job.ovl_pending = False
+                return job, "ovl", "ovl"
+
+        return None
+
+    def _any_prep_remaining_locked(self):
+        return any(
+            (not j.prep_done) or j.ovl_pending or j.ovl_active
+            for j in self.jobs
+        )
+
+    def _maybe_finalize(self, job):
+        with self.cond:
+            if job.finalized or not (job.prep_done and job.ovl_done and job.gpu_done and job.post_done):
+                return
+            job.finalized = True
+        if UI.red_flag:
+            return
+        if not job.dsf_ran:
+            t = job.ensure_tile_loaded()
+            SLINK.auto_link_tile(t)
+        _clear_todo_marker(job.lat, job.lon)
+
+    def _run_prep_step(self, job, kind, step_key):
+        UI.check_pause()
+        if UI.red_flag:
+            return
+        lat, lon = job.lat, job.lon
+        if kind == "ovl":
+            done = _step(lat, lon, "ovl", OVL.build_overlay, lat, lon)
+            if UI.red_flag:
+                return
+            if done:
+                BSTATE.mark_done(lat, lon, "ovl")
+            return
+
+        tile = job.ensure_tile_loaded(defer_color_to_gpu=True)
+        if step_key == "osm":
+            done = _step(lat, lon, "osm", VMAP.build_poly_file, tile)
+        elif step_key == "mesh":
+            done = _step(lat, lon, "mesh", MESH.build_mesh, tile)
+        elif step_key == "mask":
+            done = _step(lat, lon, "mask", MASK.build_masks, tile)
+        elif step_key == "dsf":
+            done = _step(lat, lon, "dsf", _build_tile_retrying_white, tile)
+        else:
+            done = 0
+        if UI.red_flag:
+            return
+        if done:
+            BSTATE.mark_done(lat, lon, step_key)
+
+    def _prep_worker(self):
+        try:
+            while True:
+                UI.check_pause()
+                with self.cond:
+                    while True:
+                        if UI.red_flag:
+                            self.aborted = True
+                            self.cond.notify_all()
+                            return
+                        task = self._pick_prep_task_locked()
+                        if task is not None:
+                            break
+                        if not self._any_prep_remaining_locked():
+                            return
+                        self.cond.wait(timeout=0.2)
+
+                job, kind, step_key = task
+                try:
+                    self._run_prep_step(job, kind, step_key)
+                except Exception as exc:
+                    UI.lvprint(
+                        0,
+                        f"[Batch] Step {step_key} failed for "
+                        f"{FNAMES.short_latlon(job.lat, job.lon)}: {exc}",
+                    )
+                finally:
+                    with self.cond:
+                        if kind == "ovl":
+                            job.ovl_active = False
+                            job.ovl_done = True
+                        else:
+                            job.prep_active = False
+                            if step_key == "mesh":
+                                self.mesh_done[(job.lat, job.lon)] = True
+                            job.prep_pos += 1
+                            if job.prep_pos >= len(job.prep_steps):
+                                job.prep_done = True
+                                if not UI.red_flag and job.has_gpu_work:
+                                    self._enqueue_gpu_locked(job)
+                        self.cond.notify_all()
+                    self._maybe_finalize(job)
+        finally:
+            with self.cond:
+                self.prep_workers_alive -= 1
+                self.cond.notify_all()
+
+    def _gpu_worker(self):
+        try:
+            while True:
+                UI.check_pause()
+                with self.cond:
+                    while not self.gpu_heap:
+                        if UI.red_flag:
+                            self.aborted = True
+                            return
+                        if self.prep_workers_alive == 0:
+                            return
+                        self.cond.wait(timeout=0.2)
+                    if UI.red_flag:
+                        self.aborted = True
+                        return
+                    _idx, job = heapq.heappop(self.gpu_heap)
+
+                self._run_gpu_job(job)
+        finally:
+            with self.cond:
+                self.gpu_finished = True
+                self.cond.notify_all()
+            self.post_queue.put(None)
+
+    def _run_gpu_job(self, job):
+        lat, lon = job.lat, job.lon
+        tile = job.ensure_tile_loaded(defer_color_to_gpu=True)
+        with PROG.scope(PROG.tile_name(lat, lon), None):
+            want_color = job.want["color"]
+            want_clouds = job.want["clouds"]
+            if want_color and not UI.red_flag:
+                UI.check_pause()
+                if not UI.red_flag:
+                    done = _step(lat, lon, "color", build_color, tile, True, want_clouds)
+                    if not UI.red_flag:
+                        if done:
+                            BSTATE.mark_done(lat, lon, "color")
+            if want_clouds and not UI.red_flag:
+                UI.check_pause()
+                if not UI.red_flag:
+                    done = _step(lat, lon, "clouds", build_color, tile, False, True)
+                    if not UI.red_flag:
+                        if done:
+                            BSTATE.mark_done(lat, lon, "clouds")
+
+            want_bld = job.want["bld_overlay"]
+            want_veg = job.want["veg_overlay"]
+            want_grass = job.want["grass_overlay"]
+            offloaded_grass = False
+
+            if not UI.red_flag and (want_bld or want_veg or want_grass):
+                UI.check_pause()
+                if not UI.red_flag:
+                    if want_bld or want_veg:
+                        defer_for_grass = bool(want_grass)
+                        if defer_for_grass:
+                            PIPELINE.begin_deferred_tile_cleanup(lat, lon)
+                        errors = _run_tile_bld_veg(tile, want_bld, want_veg)
+                        veg_ok = (
+                            isinstance(errors, dict)
+                            and "veg" in errors
+                            and errors["veg"] is None
+                        )
+                        if want_grass and veg_ok and not UI.red_flag:
+                            # Veg class maps are cached on disk: grass is pure
+                            # CPU and runs on the post-overlay thread so the
+                            # next tile can take the GPU right away.
+                            job.post_done = False
+                            PROG.set_waiting(lat, lon, "grass_overlay", "CPU grass", lane="post")
+                            self.post_queue.put((job, want_bld, want_veg, True))
+                            offloaded_grass = True
+                        elif want_grass and not UI.red_flag:
+                            try:
+                                done = _build_tile_grass(tile, lane="gpu")
+                                if done:
+                                    BSTATE.mark_done(lat, lon, "grass_overlay")
+                            finally:
+                                if defer_for_grass:
+                                    self._cleanup_deferred(tile, want_bld, want_veg)
+                        elif defer_for_grass:
+                            self._cleanup_deferred(tile, want_bld, want_veg)
+                    elif want_grass:
+                        done = _build_tile_grass(tile, lane="gpu")
+                        if done:
+                            BSTATE.mark_done(lat, lon, "grass_overlay")
+
+        with self.cond:
+            job.gpu_done = True
+            self.cond.notify_all()
+        if not offloaded_grass:
+            self._maybe_finalize(job)
+
+    @staticmethod
+    def _cleanup_deferred(tile, do_bld, do_veg):
+        try:
+            cache_flags = [
+                name for name in ("bld_disable_cache", "veg_disable_cache")
+                if hasattr(tile, name)
+            ]
+            ctx = (
+                PIPELINE.tile_settings(tile, cache_flags)
+                if cache_flags else contextlib.nullcontext()
+            )
+            with ctx:
+                PIPELINE.end_deferred_tile_cleanup(
+                    tile.lat, tile.lon, do_bld=do_bld, do_veg=do_veg
+                )
+        except Exception:
+            pass
+
+    def _post_worker(self):
+        while True:
+            item = self.post_queue.get()
+            if item is None:
+                return
+            job, do_bld, do_veg, deferred = item
+            tile = job.tile
+            try:
+                if not UI.red_flag:
+                    UI.check_pause()
+                if not UI.red_flag:
+                    with PROG.scope(PROG.tile_name(job.lat, job.lon), None):
+                        done = _build_tile_grass(tile, lane="post")
+                        if done:
+                            BSTATE.mark_done(job.lat, job.lon, "grass_overlay")
+            finally:
+                if deferred:
+                    self._cleanup_deferred(tile, do_bld, do_veg)
+                with self.cond:
+                    job.post_done = True
+                    self.cond.notify_all()
+                self._maybe_finalize(job)
+
+    def run(self):
+        if not self.jobs:
+            return 1
+        num_prep = _effective_prep_workers(len(self.jobs))
+        PROG.set_lane_config(prep_workers=num_prep)
+        with self.cond:
+            self.prep_workers_alive = num_prep
+
+        post_thread = threading.Thread(
+            target=self._post_worker, name="batch-post-cpu", daemon=True,
+        )
+        gpu_thread = threading.Thread(
+            target=self._gpu_worker, name="batch-gpu", daemon=True,
+        )
+        prep_threads = [
+            threading.Thread(
+                target=self._prep_worker, name=f"batch-prep-{i + 1}", daemon=True,
+            )
+            for i in range(num_prep)
+        ]
+
+        post_thread.start()
+        gpu_thread.start()
+        for t in prep_threads:
+            t.start()
+
+        for t in prep_threads:
+            t.join()
+        gpu_thread.join()
+        post_thread.join()
+        return 0 if UI.red_flag else 1
+
+
+class _TileOverlays:
+    """Sequential fallback overlay runner used when O4_BATCH_PIPELINE=0."""
 
     def __init__(self):
         self.thread = None
@@ -911,71 +1492,87 @@ def _build_tile_list(
     do_color=False, do_clouds=False, retry=None, tile_steps=None,
     do_grass_overlay=False,
 ):
-    if UI.is_working:
-        return 0
-    UI.red_flag = 0
-    UI.user_stopped = False
-    timer = time.time()
-    # The journal lets a batch that was stopped (or that died with the app)
-    # pick up at the exact step it reached rather than rebuild from scratch.
-    steps = {
-        "osm": bool(do_osm),
-        "mesh": bool(do_mesh),
-        "mask": bool(do_mask),
-        "dsf": bool(do_dsf),
-        "color": bool(do_color),
-        "clouds": bool(do_clouds),
-        "ovl": bool(do_ovl),
-        "bld_overlay": bool(do_bld_overlay),
-        "veg_overlay": bool(do_veg_overlay),
-        "grass_overlay": bool(do_grass_overlay),
-    }
-    BSTATE.begin(
-        list_lat_lon,
-        steps,
-        tile.custom_build_dir,
-        override_cfg,
-        resume_path=resume_path,
-        tile_steps=tile_steps,
-    )
-    only = retry if retry is not None else tile_steps
-    if only is not None:
-        for (lat, lon) in list_lat_lon:
-            redo = only.get((lat, lon), ())
-            for step, wanted in steps.items():
-                if wanted and step not in redo:
-                    BSTATE.leave_out(lat, lon, step)
-    PROG.begin_run(
-        list_lat_lon,
-        [step for step in BSTATE.STEPS if steps[step]],
-        title="Retry" if retry is not None else "Batch",
-        launch={"custom_build_dir": tile.custom_build_dir, "override_cfg": bool(override_cfg)},
-        tile_steps=tile_steps,
-    )
-    UI.lvprint(
-        0,
-        "Retry" if retry is not None else
-        "Batch build" + (" resumed" if resume_path else " launched"),
-        "for a number of",
-        len(list_lat_lon),
-        "tiles.",
-    )
-    overlays = _TileOverlays()
-    if do_dsf:
-        # Zones of an airport near a tile edge reach into the neighbouring
-        # tiles of the batch, so they are planned for all tiles at once.
-        tile.airport_zone_plan = _batch_airport_zone_plan(
-            tile, list_lat_lon, override_cfg
+    with UI.batch_session() as acquired:
+        if not acquired:
+            return 0
+        UI.user_stopped = False
+        timer = time.time()
+        # The journal lets a batch that was stopped (or that died with the app)
+        # pick up at the exact step it reached rather than rebuild from scratch.
+        steps = {
+            "osm": bool(do_osm),
+            "mesh": bool(do_mesh),
+            "mask": bool(do_mask),
+            "dsf": bool(do_dsf),
+            "color": bool(do_color),
+            "clouds": bool(do_clouds),
+            "ovl": bool(do_ovl),
+            "bld_overlay": bool(do_bld_overlay),
+            "veg_overlay": bool(do_veg_overlay),
+            "grass_overlay": bool(do_grass_overlay),
+        }
+        BSTATE.begin(
+            list_lat_lon,
+            steps,
+            tile.custom_build_dir,
+            override_cfg,
+            resume_path=resume_path,
+            tile_steps=tile_steps,
         )
-    try:
-        return _build_tiles(
-            tile, list_lat_lon, do_osm, do_mesh, do_mask, do_dsf, do_ovl,
-            do_bld_overlay, do_veg_overlay, override_cfg, steps, timer, overlays,
-            do_color, do_clouds, do_grass_overlay,
+        only = retry if retry is not None else tile_steps
+        if only is not None:
+            for (lat, lon) in list_lat_lon:
+                redo = only.get((lat, lon), ())
+                for step, wanted in steps.items():
+                    if wanted and step not in redo:
+                        BSTATE.leave_out(lat, lon, step)
+        PROG.begin_run(
+            list_lat_lon,
+            [step for step in BSTATE.STEPS if steps[step]],
+            title="Retry" if retry is not None else "Batch",
+            launch={"custom_build_dir": tile.custom_build_dir, "override_cfg": bool(override_cfg)},
+            tile_steps=tile_steps,
         )
-    finally:
-        tile.__dict__.pop("airport_zone_plan", None)
-        overlays.wait()
+        UI.lvprint(
+            0,
+            "Retry" if retry is not None else
+            "Batch build" + (" resumed" if resume_path else " launched"),
+            "for a number of",
+            len(list_lat_lon),
+            "tiles.",
+        )
+        if do_dsf:
+            # Zones of an airport near a tile edge reach into the neighbouring
+            # tiles of the batch, so they are planned for all tiles at once.
+            tile.airport_zone_plan = _batch_airport_zone_plan(
+                tile, list_lat_lon, override_cfg
+            )
+        try:
+            if _batch_pipelining():
+                scheduler = _BatchScheduler(tile, list_lat_lon, override_cfg, steps)
+                scheduler.run()
+                if UI.red_flag:
+                    _end_journal_on_stop()
+                    UI.exit_message_and_bottom_line()
+                    return 0
+                BSTATE.complete()
+                UI.lvprint(
+                    0, "Batch process completed in", UI.nicer_timer(time.time() - timer)
+                )
+                _print_summary()
+                return 1
+            PROG.set_lane_config(prep_workers=1)
+            overlays = _TileOverlays()
+            try:
+                return _build_tiles(
+                    tile, list_lat_lon, do_osm, do_mesh, do_mask, do_dsf, do_ovl,
+                    do_bld_overlay, do_veg_overlay, override_cfg, steps, timer, overlays,
+                    do_color, do_clouds, do_grass_overlay,
+                )
+            finally:
+                overlays.wait()
+        finally:
+            tile.__dict__.pop("airport_zone_plan", None)
 
 
 def _build_tiles(
@@ -1158,16 +1755,19 @@ def _build_tile_retrying_white(tile):
     tile_coords = FNAMES.short_latlon(tile.lat, tile.lon)
     delete_incomplete_imgs(tile)
     done = build_tile(tile)
-    if tile_coords in IMG.incomplete_imgs and not UI.red_flag:
+    with IMG._incomplete_lock:
+        white_list = list(IMG.incomplete_imgs.get(tile_coords, ()))
+    if white_list and not UI.red_flag:
         UI.lvprint(
             1,
-            f"Attempting to rebuild textures with white squares: "
-            f"{IMG.incomplete_imgs[tile_coords]}",
+            f"Attempting to rebuild textures with white squares: {white_list}",
         )
         delete_incomplete_imgs(tile)
         done = build_tile(tile)
     if not UI.red_flag:
-        for name in IMG.incomplete_imgs.get(tile_coords, []):
+        with IMG._incomplete_lock:
+            remaining = list(IMG.incomplete_imgs.get(tile_coords, ()))
+        for name in remaining:
             PROG.issue(name, "download", "parts could not be obtained; filled with white")
     return done
 
@@ -1196,9 +1796,10 @@ def remove_unwanted_textures(tile):
 def delete_incomplete_imgs(tile):
     """Delete orthophoto jpegs and dds that have white squares."""
     tile_coords = FNAMES.short_latlon(tile.lat, tile.lon)
-    if tile_coords not in IMG.incomplete_imgs:
+    with IMG._incomplete_lock:
+        file_name_list = list(IMG.incomplete_imgs.pop(tile_coords, ()))
+    if not file_name_list:
         return
-    file_name_list = IMG.incomplete_imgs[tile_coords]
     for file_name in file_name_list:
         # Delete the orthophoto jpegs with white squares
         for root, _, files in os.walk(FNAMES.Imagery_dir):
@@ -1216,5 +1817,3 @@ def delete_incomplete_imgs(tile):
                 file_path = os.path.join(root, file_name_dds)
                 os.remove(file_path)
                 UI.lvprint(1, f"Deleted: {file_name_dds} in {file_path}")
-
-    IMG.incomplete_imgs.pop(tile_coords, None)

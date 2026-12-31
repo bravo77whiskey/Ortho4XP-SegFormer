@@ -124,8 +124,12 @@ class BatchPipelineTest(unittest.TestCase):
 
     def test_overlays_of_two_tiles_never_overlap(self):
         _, events, _ = self._run(pipelined=True)
-        for a, b in zip(self.TILES, self.TILES[1:]):
-            self.assertLessEqual(self._at(events, "ovl_end", a), self._at(events, "ovl_start", b))
+        intervals = sorted(
+            (self._at(events, "ovl_start", tile), self._at(events, "ovl_end", tile), tile)
+            for tile in self.TILES
+        )
+        for (_s1, e1, _t1), (s2, _e2, _t2) in zip(intervals, intervals[1:]):
+            self.assertLessEqual(e1, s2)
 
     def test_a_tiles_overlays_start_after_its_own_dsf(self):
         _, events, _ = self._run(pipelined=True)
@@ -196,7 +200,7 @@ class BatchPipelineTest(unittest.TestCase):
     def test_grass_runs_as_its_own_step_after_the_overlays(self):
         result, events, done = self._run(pipelined=True, overlay_s=0.01, do_grass=True)
         self.assertEqual(result, 1)
-        self.assertEqual(self.grass_calls, self.TILES)
+        self.assertEqual(sorted(self.grass_calls), sorted(self.TILES))
         for tile in self.TILES:
             self.assertLessEqual(self._at(events, "ovl_end", tile), self._at(events, "grass", tile))
             self.assertIn((*tile, "grass_overlay"), done)
@@ -248,6 +252,185 @@ class BatchPipelineTest(unittest.TestCase):
         self.assertEqual(self.fills, [(False, True)] * len(self.TILES))
         self.assertEqual(self.inline, [(False, True)] * len(self.TILES))
         self.assertNotIn((10, 20, "color"), done)
+
+
+class ParallelBatchSchedulerTest(unittest.TestCase):
+    """Multi-tile non-GPU parallelism, neighbor-mesh mask ordering, and CPU grass overlap."""
+
+    def _base_patches(self, done, linked):
+        return [
+            mock.patch.object(TILE.PIPELINE, "apply_tile_settings", lambda *a, **kw: None),
+            mock.patch.object(TILE.PIPELINE, "end_deferred_tile_cleanup", lambda *a, **kw: None),
+            mock.patch.object(TILE.SLINK, "auto_link_tile",
+                              lambda tile, *a, **kw: linked.append((tile.lat, tile.lon))),
+            mock.patch.object(TILE, "_clear_todo_marker", lambda *a, **kw: None),
+            mock.patch.object(TILE.BSTATE, "begin", lambda *a, **kw: None),
+            mock.patch.object(TILE.BSTATE, "release", lambda *a, **kw: None),
+            mock.patch.object(TILE.BSTATE, "complete", lambda *a, **kw: None),
+            mock.patch.object(TILE.BSTATE, "is_done", lambda lat, lon, step: (lat, lon, step) in done),
+            mock.patch.object(TILE.BSTATE, "mark_done", lambda lat, lon, step: done.add((lat, lon, step))),
+            mock.patch.object(TILE.FNAMES, "build_dir", lambda *a, **kw: ""),
+            mock.patch.object(UI, "lvprint", lambda *a, **kw: None),
+            mock.patch.object(UI, "vprint", lambda *a, **kw: None),
+            mock.patch.object(UI, "exit_message_and_bottom_line", lambda *a, **kw: None),
+            mock.patch.dict(os.environ, {"O4_BATCH_PIPELINE": "1", "O4_BATCH_CPU_WORKERS": "3"}),
+        ]
+
+    def test_more_than_two_tiles_prep_in_parallel_while_gpu_runs(self):
+        tiles = [(10, 20), (10, 21), (10, 22), (10, 23), (10, 24)]
+        done = set()
+        linked = []
+        lock = threading.Lock()
+        active_prep = 0
+        max_prep = 0
+        active_total = 0
+        max_total = 0
+
+        def dsf(tile):
+            nonlocal active_prep, max_prep, active_total, max_total
+            with lock:
+                active_prep += 1
+                active_total += 1
+                max_prep = max(max_prep, active_prep)
+                max_total = max(max_total, active_total)
+            time.sleep(0.15)
+            with lock:
+                active_prep -= 1
+                active_total -= 1
+            return 1
+
+        def overlays(lat, lon, build_dir, do_bld=True, do_veg=True):
+            nonlocal active_total, max_total
+            with lock:
+                active_total += 1
+                max_total = max(max_total, active_total)
+            time.sleep(0.25)
+            with lock:
+                active_total -= 1
+            return {"bld": None, "veg": None}
+
+        patches = self._base_patches(done, linked) + [
+            mock.patch.object(TILE, "build_tile", dsf),
+            mock.patch.object(TILE.PIPELINE, "process_overlays_tile", overlays),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        UI.red_flag = False
+        UI.is_working = 0
+
+        result = TILE.build_tile_list(
+            _Tile(), tiles, False, False, False, True, False,
+            do_bld_overlay=True, do_veg_overlay=True,
+        )
+        self.assertEqual(result, 1)
+        self.assertGreaterEqual(max_prep, 3)
+        self.assertGreaterEqual(max_total, 4)
+
+    def test_mask_waits_for_neighbor_meshes_without_deadlock(self):
+        # 2x2 contiguous grid with only 2 prep workers: every tile's mask
+        # depends on all 3 neighbors' meshes; DAG scheduling must never deadlock.
+        tiles = [(10, 20), (10, 21), (11, 20), (11, 21)]
+        done = set()
+        linked = []
+        lock = threading.Lock()
+        times = {}
+
+        def record(name, delay):
+            def fn(tile):
+                with lock:
+                    times[(name + "_start", tile.lat, tile.lon)] = time.perf_counter()
+                time.sleep(delay)
+                with lock:
+                    times[(name + "_end", tile.lat, tile.lon)] = time.perf_counter()
+                return 1
+            return fn
+
+        patches = self._base_patches(done, linked) + [
+            mock.patch.dict(os.environ, {"O4_BATCH_PIPELINE": "1", "O4_BATCH_CPU_WORKERS": "2"}),
+            mock.patch.object(TILE.VMAP, "build_poly_file", record("osm", 0.02)),
+            mock.patch.object(TILE.MESH, "build_mesh", record("mesh", 0.05)),
+            mock.patch.object(TILE.MASK, "build_masks", record("mask", 0.03)),
+            mock.patch.object(TILE, "build_tile", record("dsf", 0.02)),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        UI.red_flag = False
+        UI.is_working = 0
+
+        result = TILE.build_tile_list(_Tile(), tiles, True, True, True, True, False)
+        self.assertEqual(result, 1)
+        for lat, lon in tiles:
+            mstart = times[("mask_start", lat, lon)]
+            for nlat, nlon in tiles:
+                self.assertLessEqual(
+                    times[("mesh_end", nlat, nlon)], mstart,
+                    f"mask for {(lat, lon)} started before neighbor mesh {(nlat, nlon)} ended",
+                )
+
+    def test_cached_grass_overlaps_next_tile_gpu_overlays(self):
+        tiles = [(10, 20), (10, 21)]
+        done = set()
+        linked = []
+        lock = threading.Lock()
+        times = {}
+
+        def overlays(lat, lon, build_dir, do_bld=True, do_veg=True):
+            with lock:
+                times[("ovl_start", lat, lon)] = time.perf_counter()
+            time.sleep(0.20)
+            with lock:
+                times[("ovl_end", lat, lon)] = time.perf_counter()
+            return {"bld": None, "veg": None}
+
+        def grass(lat, lon, build_dir):
+            with lock:
+                times[("grass_start", lat, lon)] = time.perf_counter()
+            time.sleep(0.20)
+            with lock:
+                times[("grass_end", lat, lon)] = time.perf_counter()
+            return True
+
+        patches = self._base_patches(done, linked) + [
+            mock.patch.object(TILE.PIPELINE, "process_overlays_tile", overlays),
+            mock.patch.object(TILE.PIPELINE, "process_grass_tile", grass),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        UI.red_flag = False
+        UI.is_working = 0
+
+        result = TILE.build_tile_list(
+            _Tile(), tiles, False, False, False, False, False,
+            do_bld_overlay=True, do_veg_overlay=True, do_grass_overlay=True,
+        )
+        self.assertEqual(result, 1)
+        # Tile 0's cached grass (CPU post lane) overlaps Tile 1's GPU overlays.
+        self.assertLess(times[("grass_start", 10, 20)], times[("ovl_end", 10, 21)])
+        self.assertLess(times[("ovl_start", 10, 21)], times[("grass_end", 10, 20)])
+        self.assertIn((10, 20, "grass_overlay"), done)
+        self.assertIn((10, 21, "grass_overlay"), done)
+
+    def test_vect_scalx_is_thread_local_in_batch(self):
+        import O4_Vector_Utils as VECT
+        results = {}
+        barrier = threading.Barrier(2)
+
+        def worker(key, val):
+            VECT.set_scalx(val)
+            barrier.wait(timeout=2)
+            results[key] = VECT.get_scalx()
+
+        UI.is_working = False
+        with UI.batch_session() as acquired:
+            self.assertTrue(acquired)
+            t1 = threading.Thread(target=worker, args=("eq", 1.0))
+            t2 = threading.Thread(target=worker, args=("hi", 0.5))
+            t1.start(); t2.start()
+            t1.join(); t2.join()
+        self.assertEqual(results, {"eq": 1.0, "hi": 0.5})
 
 
 if __name__ == "__main__":

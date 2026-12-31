@@ -3,6 +3,7 @@ import time
 import io
 import bz2
 import random
+import threading
 import requests
 import numpy
 from shapely import geometry, ops
@@ -30,6 +31,10 @@ max_retry_after_wait = 60
 # Developer/testing switch. Existing OSM cache is still reused first.
 disable_osm_downloads = False
 _simulator_water_geometry_cache = {}
+_simulator_water_cache_lock = threading.Lock()
+# Cap concurrent live Overpass HTTP queries across parallel batch tiles so
+# public endpoints are not rate-limited (local PBF slicing is unaffected).
+_overpass_sem = threading.BoundedSemaphore(2)
 
 ################################################################################
 class OSM_layer:
@@ -982,13 +987,16 @@ def _parse_simulator_water_dsf(dsf_path, ovl_module, lat, lon):
             lat,
             lon,
         )
-        if cache_key in _simulator_water_geometry_cache:
-            return _simulator_water_geometry_cache[cache_key]
+        with _simulator_water_cache_lock:
+            cached = _simulator_water_geometry_cache.get(cache_key)
+        if cached is not None:
+            return cached
         lines = _read_simulator_dsf_text(
             dsf_path, ovl_module, lat, lon, "fallback_water_dsf"
         )
         water_area = _water_geometry_from_dsf_text(lines, lat, lon, dsf_path)
-        _simulator_water_geometry_cache[cache_key] = water_area
+        with _simulator_water_cache_lock:
+            _simulator_water_geometry_cache[cache_key] = water_area
         return water_area
     except Exception as exc:
         UI.vprint(1, "      Simulator water fallback failed:", exc)
@@ -1043,12 +1051,15 @@ def _parse_simulator_network_dsf(dsf_path, ovl_module, lat, lon):
     if not dsftool or not os.path.exists(dsftool):
         UI.vprint(1, "      Simulator fallback skipped: DSFTool not found.")
         return []
-    tmp_dsf = os.path.join(FNAMES.Tmp_dir, FNAMES.short_latlon(lat, lon) + ".dsf")
+    tmp_dir = os.path.join(
+        FNAMES.Tmp_dir, f"osm_net_{FNAMES.short_latlon(lat, lon)}"
+    )
+    tmp_dsf = os.path.join(tmp_dir, FNAMES.short_latlon(lat, lon) + ".dsf")
     tmp_txt = os.path.join(
-        FNAMES.Tmp_dir, FNAMES.short_latlon(lat, lon) + "_fallback_dsf.txt"
+        tmp_dir, FNAMES.short_latlon(lat, lon) + "_fallback_dsf.txt"
     )
     try:
-        os.makedirs(FNAMES.Tmp_dir, exist_ok=True)
+        os.makedirs(tmp_dir, exist_ok=True)
         shutil.copy(dsf_path, tmp_dsf)
         with open(tmp_dsf, "rb") as dsf_file:
             dsfid = dsf_file.read(2).decode("ascii", errors="ignore")
@@ -1059,7 +1070,7 @@ def _parse_simulator_network_dsf(dsf_path, ovl_module, lat, lon):
                 [
                     ovl_module.unzip_cmd,
                     "e",
-                    f"-o{FNAMES.Tmp_dir}",
+                    f"-o{tmp_dir}",
                     archive_path,
                 ],
                 stdout=subprocess.DEVNULL,
@@ -1106,12 +1117,7 @@ def _parse_simulator_network_dsf(dsf_path, ovl_module, lat, lon):
         UI.vprint(1, "      Simulator network fallback failed:", exc)
         return []
     finally:
-        for tmp_path in (tmp_dsf, tmp_txt):
-            try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-            except Exception:
-                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _simulator_network_fallback(osm_layer, lat, lon, cached_suffix):
@@ -1345,13 +1351,16 @@ def get_overpass_data(query, bbox, server_code=None):
         wait = 2 ** tentative
         UI.vprint(3, base_url, payload)
         try:
-            s = requests.Session()
-            r = s.post(
-                base_url,
-                data={"data": payload},
-                headers={"User-Agent": overpass_user_agent},
-                timeout=60,
-            )
+            with _overpass_sem:
+                if UI.red_flag:
+                    return 0
+                s = requests.Session()
+                r = s.post(
+                    base_url,
+                    data={"data": payload},
+                    headers={"User-Agent": overpass_user_agent},
+                    timeout=60,
+                )
             UI.vprint(3, "OSM response status :", r.status_code)
             if r.status_code == 200:
                 if (

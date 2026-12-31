@@ -30,12 +30,28 @@ import time
 from contextlib import contextmanager
 
 QUEUED = "queued"
+WAITING = "waiting"
 RUNNING = "running"
 DONE = "done"
 ISSUES = "issues"
 FAILED = "failed"
 SKIPPED = "skipped"
 STOPPED = "stopped"
+
+# Default execution lane per step key (grass_overlay can override to "post"
+# when reusing cached vegetation class maps on the CPU).
+_DEFAULT_LANES = {
+    "osm": "cpu",
+    "mesh": "cpu",
+    "mask": "cpu",
+    "dsf": "cpu",
+    "ovl": "cpu",
+    "color": "gpu",
+    "clouds": "gpu",
+    "bld_overlay": "gpu",
+    "veg_overlay": "gpu",
+    "grass_overlay": "gpu",
+}
 
 # Short names for the tree rows and the log prefixes.
 STEP_NAMES = {
@@ -112,10 +128,15 @@ class Step:
         self.total = None
         self.pct = None
         self.note = ""
+        self.wait_reason = ""
+        self.lane = None
         self.parts = {}
         self.issues = []
         # Started by ahead() inside an earlier step: step() carries on from it.
         self.ahead = False
+
+    def effective_lane(self):
+        return self.lane or _DEFAULT_LANES.get(self.key, "cpu")
 
     def elapsed(self, now):
         if self.t0 is None:
@@ -145,16 +166,39 @@ class Tile:
             return QUEUED
         if RUNNING in states:
             return RUNNING
+        if WAITING in states:
+            return WAITING
         if FAILED in states:
             return FAILED
         if STOPPED in states:
             return STOPPED
         if QUEUED in states:
-            # Between two steps, or its overlays wait for the previous tile's.
-            return RUNNING
+            # Earlier steps finished; remaining steps are waiting for their lane.
+            return WAITING
         if ISSUES in states:
             return ISSUES
         return DONE
+
+    def phase(self):
+        """High-level execution phase for lane strips and Earth map coloring."""
+        running_lanes = {
+            s.effective_lane() for s in self.steps.values() if s.state == RUNNING
+        }
+        if "gpu" in running_lanes:
+            return "gpu"
+        if running_lanes:
+            return "cpu"
+        return self.state()
+
+    def wait_reason(self):
+        for s in self.steps.values():
+            if s.state == WAITING and s.wait_reason:
+                return s.wait_reason
+        if self.state() == WAITING:
+            for s in self.steps.values():
+                if s.state in (QUEUED, WAITING):
+                    return "GPU" if s.effective_lane() == "gpu" else "worker"
+        return ""
 
     def times(self, now):
         starts = [s.t0 for s in self.steps.values() if s.t0 is not None]
@@ -174,6 +218,7 @@ class Run:
         self.t1 = None
         self.state = RUNNING
         self.steps = list(steps)
+        self.prep_workers = 1
         self.tiles = {}
         for lat, lon in tiles:
             tile = Tile(lat, lon)
@@ -230,8 +275,61 @@ def end_run():
                 if step.state == RUNNING:
                     step.state = STOPPED
                     step.t1 = _run.t1
+                elif step.state == WAITING:
+                    step.state = STOPPED if is_stopped() else QUEUED
+                    step.wait_reason = ""
         _run.state = STOPPED if is_stopped() else DONE
         _changed()
+
+
+def set_lane_config(prep_workers=None):
+    """Record how many parallel CPU/prep workers this run uses (for the UI)."""
+    with _lock:
+        if _run is None:
+            return
+        if prep_workers is not None:
+            _run.prep_workers = max(1, int(prep_workers))
+            _changed()
+
+
+def set_waiting(lat, lon, key, reason="", lane=None):
+    """Mark a queued step of a tile as waiting on a resource (GPU, neighbor mesh, etc.)."""
+    with _lock:
+        if _run is None or _run.t1 is not None:
+            return
+        tile = _run.tiles.get(tile_name(lat, lon))
+        node = None if tile is None else tile.steps.get(key)
+        if node is None or node.state not in (QUEUED, WAITING):
+            return
+        if lane is not None:
+            node.lane = lane
+        if node.state != WAITING or node.wait_reason != reason:
+            node.state = WAITING
+            node.wait_reason = reason
+            _changed()
+
+
+def clear_waiting(lat, lon, key):
+    """Return a waiting step back to QUEUED when its blocker is cleared."""
+    with _lock:
+        if _run is None:
+            return
+        tile = _run.tiles.get(tile_name(lat, lon))
+        node = None if tile is None else tile.steps.get(key)
+        if node is not None and node.state == WAITING:
+            node.state = QUEUED
+            node.wait_reason = ""
+            _changed()
+
+
+@contextmanager
+def waiting(lat, lon, key, reason="", lane=None):
+    """Context manager marking ``(lat, lon, key)`` as WAITING while blocked."""
+    set_waiting(lat, lon, key, reason=reason, lane=lane)
+    try:
+        yield
+    finally:
+        clear_waiting(lat, lon, key)
 
 
 def tile_skipped(lat, lon):
@@ -243,6 +341,7 @@ def tile_skipped(lat, lon):
         tile.skipped = True
         for step in tile.steps.values():
             step.state = SKIPPED
+            step.wait_reason = ""
         _changed()
 
 
@@ -252,8 +351,9 @@ def step_skipped(lat, lon, key):
         if _run is None:
             return
         node = _run.tile(lat, lon).steps.get(key)
-        if node is not None and node.state == QUEUED:
+        if node is not None and node.state in (QUEUED, WAITING):
             node.state = SKIPPED
+            node.wait_reason = ""
             _changed()
 
 
@@ -268,7 +368,7 @@ class _StepScope:
 
 
 @contextmanager
-def step(lat, lon, key):
+def step(lat, lon, key, lane=None):
     """Run one step of a tile: mark it running, and done/failed when it ends.
 
     The calling thread works for this tile and step until the block ends.
@@ -284,12 +384,15 @@ def step(lat, lon, key):
             )
             _loose.clear()
         node = _run.tile(lat, lon).step(key)
+        if lane is not None:
+            node.lane = lane
         if not (node.ahead and node.state == RUNNING):
             node.state = RUNNING
             node.t0 = time.time()
             node.t1 = None
             node.done = node.total = node.pct = None
             node.note = ""
+            node.wait_reason = ""
             node.parts = {}
             node.issues = []
         node.ahead = False
@@ -519,10 +622,21 @@ def snapshot():
         if _run is None:
             return {"run": None, "loose": loose}
         tiles = []
+        gpu_active = []
+        cpu_active = []
+        post_active = []
+        gpu_waiting = 0
+        waiting_tiles = 0
         for tile in _run.tiles.values():
             steps = []
+            tile_waiting_gpu = False
             for node in tile.steps.values():
-                steps.append({
+                eff_lane = node.effective_lane()
+                parts = [
+                    {"label": p.label, "done": p.done, "total": p.total, "pct": p.pct}
+                    for p in node.parts.values()
+                ]
+                sdict = {
                     "key": node.key,
                     "name": STEP_NAMES.get(node.key, node.key),
                     "state": node.state,
@@ -531,15 +645,37 @@ def snapshot():
                     "total": node.total,
                     "pct": node.pct,
                     "note": node.note,
-                    "parts": [
-                        {"label": p.label, "done": p.done, "total": p.total, "pct": p.pct}
-                        for p in node.parts.values()
-                    ],
+                    "wait_reason": node.wait_reason,
+                    "lane": eff_lane,
+                    "parts": parts,
                     "issues": [(i.item, i.stage, i.message) for i in node.issues],
-                })
+                }
+                steps.append(sdict)
+                if node.state == RUNNING:
+                    entry = {
+                        "tile": tile.name, "lat": tile.lat, "lon": tile.lon,
+                        "step": node.key, "name": sdict["name"],
+                        "done": node.done, "total": node.total, "pct": node.pct,
+                        "note": node.note, "parts": parts,
+                    }
+                    if eff_lane == "gpu":
+                        gpu_active.append(entry)
+                    elif eff_lane == "post":
+                        post_active.append(entry)
+                    else:
+                        cpu_active.append(entry)
+                elif node.state == WAITING and eff_lane == "gpu":
+                    tile_waiting_gpu = True
+            tstate = tile.state()
+            if tstate == WAITING:
+                waiting_tiles += 1
+            if tile_waiting_gpu:
+                gpu_waiting += 1
             tiles.append({
                 "name": tile.name, "lat": tile.lat, "lon": tile.lon,
-                "state": tile.state(), "elapsed": tile.times(now), "steps": steps,
+                "state": tstate, "phase": tile.phase(),
+                "wait_reason": tile.wait_reason(),
+                "elapsed": tile.times(now), "steps": steps,
             })
         return {
             "run": {
@@ -549,6 +685,14 @@ def snapshot():
                 "elapsed": (_run.t1 or now) - _run.t0,
                 "tiles": tiles,
                 "launch": dict(_run.launch),
+                "lanes": {
+                    "prep_capacity": _run.prep_workers,
+                    "gpu": gpu_active,
+                    "cpu": cpu_active,
+                    "post": post_active,
+                    "gpu_waiting": gpu_waiting,
+                    "waiting_tiles": waiting_tiles,
+                },
             },
             "loose": loose,
         }

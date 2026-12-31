@@ -117,6 +117,16 @@ class ColorStepsTest(unittest.TestCase):
         path = self._texture("3_3_BI16.dds", (CCB.MARK_VERSION, 2025 << 16))
         self.assertIsNone(CCB.rebuild_reason(self.tile, (3, 3, 16, "BI"), path))
 
+    def test_plan_tile_picks_up_deferred_missing_dds(self):
+        # Step 3 in a pipelined batch writes .ter files and downloads JPEGs
+        # while deferring eligible DDS conversion to the GPU colour step.
+        with open(os.path.join(self.dir.name, "terrain", "10_20_BI16.ter"), "w") as f:
+            f.write("A\n800\nTERRAIN\n\nBASE_TEX_NOWRAP ../textures/10_20_BI16.dds\n")
+        todo = CCB.plan_tile(self.tile, True, False)
+        self.assertEqual(len(todo), 1)
+        self.assertEqual(todo[0][0], (20, 10, 16, "BI"))
+        self.assertEqual(todo[0][1], "not colour-corrected yet")
+
 
 if __name__ == "__main__":
     unittest.main()

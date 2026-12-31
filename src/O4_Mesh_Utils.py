@@ -544,11 +544,9 @@ def extract_mesh_to_obj(
 
 ################################################################################
 def build_mesh(tile):
-    if UI.is_working:
+    if not UI.enter_step():
         return 0
-    UI.is_working = 1
-    UI.red_flag = False
-    VECT.scalx = cos((tile.lat + 0.5) * pi / 180)
+    VECT.set_scalx(cos((tile.lat + 0.5) * pi / 180))
     UI.logprint(
         "Step 2 for tile lat=", tile.lat, ", lon=", tile.lon, ": starting."
     )
@@ -815,10 +813,8 @@ def build_mesh(tile):
 
 ################################################################################
 def sort_mesh(tile):
-    if UI.is_working:
+    if not UI.enter_step():
         return 0
-    UI.is_working = 1
-    UI.red_flag = False
     mesh_file = FNAMES.mesh_file(tile.build_dir, tile.lat, tile.lon)
     if not os.path.isfile(mesh_file):
         UI.exit_message_and_bottom_line("\nERROR: Could not find ", mesh_file)

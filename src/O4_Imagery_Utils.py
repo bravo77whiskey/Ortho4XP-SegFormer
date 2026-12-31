@@ -4,6 +4,7 @@ import queue
 import random
 import subprocess
 import sys
+import threading
 
 _CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 import time
@@ -116,6 +117,19 @@ combined_providers_dict = {}
 local_combined_providers_dict = {}
 extents_dict = {"global": {"dir": None, "code": "global"}}
 color_filters_dict = {"none": []}
+
+_providers_lock = threading.RLock()
+_extents_lock = threading.RLock()
+_incomplete_lock = threading.Lock()
+
+
+def local_combined_providers(tile=None):
+    """Per-tile combined providers when initialized on ``tile``, else module global."""
+    if tile is not None:
+        per_tile = getattr(tile, "local_combined_providers_dict", None)
+        if per_tile is not None:
+            return per_tile
+    return local_combined_providers_dict
 
 ################################################################################
 def initialize_extents_dict():
@@ -645,7 +659,7 @@ def initialize_local_combined_providers_dict(tile):
     # ones whose coverage intersect the given tile.
     global local_combined_providers_dict, extents_dict
     UI.vprint(1, "-> Initializing providers with potential data on this tile.")
-    local_combined_providers_dict = {}
+    local_dict = {}
     test_set = set([tile.default_website])
     for region in tile.zone_list[:]:
         test_set.add(region[2])
@@ -672,7 +686,7 @@ def initialize_local_combined_providers_dict(tile):
             )
             return 0
         if len(comb_list) == 1:
-            local_combined_providers_dict[provider_code] = comb_list
+            local_dict[provider_code] = comb_list
             continue
         # len(comb_list > 1)
         new_comb_list = []
@@ -681,152 +695,156 @@ def initialize_local_combined_providers_dict(tile):
             if name[0] == "!":
                 name = name[1:]
             if extents_dict[name]["dir"] == "LowRes":
-                new_rlayer = dict(rlayer)
-                new_extent_code = (
-                    name + "_" + FNAMES.short_latlon(tile.lat, tile.lon)
-                )
-                new_rlayer["extent_code"] = new_extent_code
-                new_comb_list.append(new_rlayer)
-                extents_dict[new_extent_code] = {
-                    "dir": "Auto",
-                    "code": new_extent_code,
-                    "mask_bounds": [
-                        tile.lon - 0.1,
-                        tile.lat - 0.1,
-                        tile.lon + 1.1,
-                        tile.lat + 1.1,
-                    ],
-                }
-                if os.path.exists(
-                    os.path.join(
-                        FNAMES.Extent_dir, "Auto", new_extent_code + ".png"
+                with _extents_lock:
+                    new_rlayer = dict(rlayer)
+                    new_extent_code = (
+                        name + "_" + FNAMES.short_latlon(tile.lat, tile.lon)
                     )
-                ):
-                    UI.vprint(1, "    Recycling layer mask for ", name)
-                    continue
-                UI.vprint(1, "    Building layer mask for ", name)
-                # need to build the extent mask over that tile
-                if not os.path.isdir(os.path.join(FNAMES.Extent_dir, "Auto")):
-                    os.makedirs(os.path.join(FNAMES.Extent_dir, "Auto"))
-                cached_file_name = os.path.join(
-                    FNAMES.Extent_dir, "LowRes", name + ".osm.bz2"
-                )
-                pixel_size = 10
-                try:
-                    buffer_width = (
-                        extents_dict[name]["buffer_width"] / pixel_size
-                    )
-                except:
-                    buffer_width = 0.0
-                try:
-                    mask_width = int(
-                        extents_dict[name]["mask_width"] / pixel_size
-                    )
-                except:
-                    mask_width = int(100 / pixel_size)
-                pixel_size = pixel_size / 111139
-                vector_map = VECT.Vector_Map()
-                osm_layer = OSM.OSM_layer()
-                if not os.path.exists(cached_file_name):
-                    UI.vprint(
-                        0,
-                        "Error, missing OSM data for extent code",
-                        name,
-                        ", exiting.",
-                    )
-                    del extents_dict[new_extent_code]
-                    return 0
-                osm_layer.update_dicosm(cached_file_name, None)
-                multipolygon_area = OSM.OSM_to_MultiPolygon(osm_layer, 0, 0)
-                del osm_layer
-                if not multipolygon_area.area:
-                    UI.vprint(
-                        0,
-                        "Error, erroneous OSM data for extent code",
-                        name,
-                        ", skipped.",
-                    )
-                    continue
-                vector_map.encode_MultiPolygon(
-                    multipolygon_area,
-                    VECT.dummy_alt,
-                    "WATER",
-                    check=False,
-                    cut=False,
-                )
-                vector_map.write_node_file(name + ".node")
-                vector_map.write_poly_file(name + ".poly")
-                MESH.triangulate(name, ".")
-                (
-                    (xmin, ymin, xmax, ymax),
-                    mask_im,
-                ) = MASK.triangulation_to_image(
-                    name,
-                    pixel_size,
-                    (
-                        tile.lon - 0.1,
-                        tile.lat - 0.1,
-                        tile.lon + 1.1,
-                        tile.lat + 1.1,
-                    ),
-                )
-                if buffer_width:
-                    mask_im = mask_im.filter(
-                        ImageFilter.GaussianBlur(buffer_width / 4)
-                    )
-                    if buffer_width > 0:
-                        mask_im = Image.fromarray(
-                            (
-                                numpy.array(mask_im, dtype=numpy.uint8) > 0
-                            ).astype(numpy.uint8)
-                            * 255
+                    new_rlayer["extent_code"] = new_extent_code
+                    new_comb_list.append(new_rlayer)
+                    extents_dict[new_extent_code] = {
+                        "dir": "Auto",
+                        "code": new_extent_code,
+                        "mask_bounds": [
+                            tile.lon - 0.1,
+                            tile.lat - 0.1,
+                            tile.lon + 1.1,
+                            tile.lat + 1.1,
+                        ],
+                    }
+                    if os.path.exists(
+                        os.path.join(
+                            FNAMES.Extent_dir, "Auto", new_extent_code + ".png"
                         )
-                    else:  # buffer width can be negative
-                        mask_im = Image.fromarray(
-                            (
-                                numpy.array(mask_im, dtype=numpy.uint8) == 255
-                            ).astype(numpy.uint8)
-                            * 255
-                        )
-                if mask_width:
-                    mask_width += 1
-                    img_array = numpy.array(mask_im, dtype=numpy.uint8)
-                    kernel = numpy.ones(int(mask_width)) / int(mask_width)
-                    kernel = numpy.array(range(1, 2 * mask_width))
-                    kernel[mask_width:] = range(mask_width - 1, 0, -1)
-                    kernel = kernel / mask_width ** 2
-                    for i in range(0, len(img_array)):
-                        img_array[i] = numpy.convolve(
-                            img_array[i], kernel, "same"
-                        )
-                    img_array = img_array.transpose()
-                    for i in range(0, len(img_array)):
-                        img_array[i] = numpy.convolve(
-                            img_array[i], kernel, "same"
-                        )
-                    img_array = img_array.transpose()
-                    img_array[img_array >= 128] = 255
-                    img_array[img_array < 128] *= 2
-                    img_array = numpy.array(img_array, dtype=numpy.uint8)
-                    mask_im = Image.fromarray(img_array)
-                mask_im.save(
-                    os.path.join(
-                        FNAMES.Extent_dir, "Auto", new_extent_code + ".png"
+                    ):
+                        UI.vprint(1, "    Recycling layer mask for ", name)
+                        continue
+                    UI.vprint(1, "    Building layer mask for ", name)
+                    # need to build the extent mask over that tile
+                    if not os.path.isdir(os.path.join(FNAMES.Extent_dir, "Auto")):
+                        os.makedirs(os.path.join(FNAMES.Extent_dir, "Auto"), exist_ok=True)
+                    cached_file_name = os.path.join(
+                        FNAMES.Extent_dir, "LowRes", name + ".osm.bz2"
                     )
-                )
-                for f in [
-                    name + ".poly",
-                    name + ".node",
-                    name + ".1.node",
-                    name + ".1.ele",
-                ]:
+                    pixel_size = 10
                     try:
-                        os.remove(f)
+                        buffer_width = (
+                            extents_dict[name]["buffer_width"] / pixel_size
+                        )
                     except:
-                        pass
+                        buffer_width = 0.0
+                    try:
+                        mask_width = int(
+                            extents_dict[name]["mask_width"] / pixel_size
+                        )
+                    except:
+                        mask_width = int(100 / pixel_size)
+                    pixel_size = pixel_size / 111139
+                    vector_map = VECT.Vector_Map()
+                    osm_layer = OSM.OSM_layer()
+                    if not os.path.exists(cached_file_name):
+                        UI.vprint(
+                            0,
+                            "Error, missing OSM data for extent code",
+                            name,
+                            ", exiting.",
+                        )
+                        del extents_dict[new_extent_code]
+                        return 0
+                    osm_layer.update_dicosm(cached_file_name, None)
+                    multipolygon_area = OSM.OSM_to_MultiPolygon(osm_layer, 0, 0)
+                    del osm_layer
+                    if not multipolygon_area.area:
+                        UI.vprint(
+                            0,
+                            "Error, erroneous OSM data for extent code",
+                            name,
+                            ", skipped.",
+                        )
+                        continue
+                    vector_map.encode_MultiPolygon(
+                        multipolygon_area,
+                        VECT.dummy_alt,
+                        "WATER",
+                        check=False,
+                        cut=False,
+                    )
+                    vector_map.write_node_file(name + ".node")
+                    vector_map.write_poly_file(name + ".poly")
+                    MESH.triangulate(name, ".")
+                    (
+                        (xmin, ymin, xmax, ymax),
+                        mask_im,
+                    ) = MASK.triangulation_to_image(
+                        name,
+                        pixel_size,
+                        (
+                            tile.lon - 0.1,
+                            tile.lat - 0.1,
+                            tile.lon + 1.1,
+                            tile.lat + 1.1,
+                        ),
+                    )
+                    if buffer_width:
+                        mask_im = mask_im.filter(
+                            ImageFilter.GaussianBlur(buffer_width / 4)
+                        )
+                        if buffer_width > 0:
+                            mask_im = Image.fromarray(
+                                (
+                                    numpy.array(mask_im, dtype=numpy.uint8) > 0
+                                ).astype(numpy.uint8)
+                                * 255
+                            )
+                        else:  # buffer width can be negative
+                            mask_im = Image.fromarray(
+                                (
+                                    numpy.array(mask_im, dtype=numpy.uint8) == 255
+                                ).astype(numpy.uint8)
+                                * 255
+                            )
+                    if mask_width:
+                        mask_width += 1
+                        img_array = numpy.array(mask_im, dtype=numpy.uint8)
+                        kernel = numpy.ones(int(mask_width)) / int(mask_width)
+                        kernel = numpy.array(range(1, 2 * mask_width))
+                        kernel[mask_width:] = range(mask_width - 1, 0, -1)
+                        kernel = kernel / mask_width ** 2
+                        for i in range(0, len(img_array)):
+                            img_array[i] = numpy.convolve(
+                                img_array[i], kernel, "same"
+                            )
+                        img_array = img_array.transpose()
+                        for i in range(0, len(img_array)):
+                            img_array[i] = numpy.convolve(
+                                img_array[i], kernel, "same"
+                            )
+                        img_array = img_array.transpose()
+                        img_array[img_array >= 128] = 255
+                        img_array[img_array < 128] *= 2
+                        img_array = numpy.array(img_array, dtype=numpy.uint8)
+                        mask_im = Image.fromarray(img_array)
+                    mask_im.save(
+                        os.path.join(
+                            FNAMES.Extent_dir, "Auto", new_extent_code + ".png"
+                        )
+                    )
+                    for f in [
+                        name + ".poly",
+                        name + ".node",
+                        name + ".1.node",
+                        name + ".1.ele",
+                    ]:
+                        try:
+                            os.remove(f)
+                        except:
+                            pass
             else:
                 new_comb_list.append(rlayer)
-        local_combined_providers_dict[provider_code] = new_comb_list
+        local_dict[provider_code] = new_comb_list
+    tile.local_combined_providers_dict = local_dict
+    if not UI.in_batch():
+        local_combined_providers_dict = local_dict
     UI.vprint(2, "     Done.")
     return 1
 
@@ -1609,7 +1627,8 @@ def download_jpeg_ortho(
             "(even at lower ZL), it was filled with white there.",
         )
         tile_coords = Path(file_dir).parent.name
-        incomplete_imgs.setdefault(tile_coords, []).append(file_name)
+        with _incomplete_lock:
+            incomplete_imgs.setdefault(tile_coords, []).append(file_name)
     os.makedirs(file_dir, exist_ok=True)
     try:
         if super_resol_factor == 1:
@@ -1680,9 +1699,10 @@ def build_jpeg_ortho(
     tile, til_x_left, til_y_top, zoomlevel, provider_code, out_file_name=""
 ):
     texture_attributes = (til_x_left, til_y_top, zoomlevel, provider_code)
-    if provider_code in local_combined_providers_dict:
+    local_combined = local_combined_providers(tile)
+    if provider_code in local_combined:
         data_found = False
-        for rlayer in local_combined_providers_dict[provider_code]:
+        for rlayer in local_combined[provider_code]:
             (y0, x0) = GEO.gtile_to_wgs84(til_x_left, til_y_top, zoomlevel)
             (y1, x1) = GEO.gtile_to_wgs84(
                 til_x_left + 16, til_y_top + 16, zoomlevel
@@ -1693,7 +1713,7 @@ def build_jpeg_ortho(
                 else False
             )
             accept_layer = len(
-                local_combined_providers_dict[provider_code]
+                local_combined[provider_code]
             ) == 1 or has_data(
                 (x0, y0, x1, y1), rlayer["extent_code"], is_mask_layer
             )
@@ -2017,13 +2037,14 @@ def color_transform(im, color_code):
 
 ################################################################################
 def combine_textures(tile, til_x_left, til_y_top, zoomlevel, provider_code):
+    local_combined = local_combined_providers(tile)
     big_image = Image.new("RGBA", (4096, 4096))
     (y0, x0) = GEO.gtile_to_wgs84(til_x_left, til_y_top, zoomlevel)
     (y1, x1) = GEO.gtile_to_wgs84(til_x_left + 16, til_y_top + 16, zoomlevel)
     mask_weight_below = numpy.zeros((4096, 4096), dtype=numpy.uint16)
     # we do not need to bother with masks then
-    if len(local_combined_providers_dict[provider_code]) == 1:
-        rlayer = local_combined_providers_dict[provider_code][0]
+    if len(local_combined[provider_code]) == 1:
+        rlayer = local_combined[provider_code][0]
         true_til_x_left = til_x_left
         true_til_y_top = til_y_top
         true_zl = zoomlevel
@@ -2072,7 +2093,7 @@ def combine_textures(tile, til_x_left, til_y_top, zoomlevel, provider_code):
         UI.vprint(2, "Finished imprinting", til_x_left, til_y_top)
         return true_im
     # the real situation now where there are more than one layer with data
-    for rlayer in local_combined_providers_dict[provider_code][::-1]:
+    for rlayer in local_combined[provider_code][::-1]:
         mask = has_data(
             (x0, y0, x1, y1),
             rlayer["extent_code"],
@@ -2242,7 +2263,9 @@ def convert_texture(
         file_dir = FNAMES.jpeg_file_dir_from_attributes(
             tile.lat, tile.lon, zoomlevel, providers_dict[provider_code]
         )
-    if (provider_code in local_combined_providers_dict) and (
+    local_combined = local_combined_providers(tile)
+    tmp_prefix = f"{FNAMES.short_latlon(tile.lat, tile.lon)}_"
+    if (provider_code in local_combined) and (
         (provider_code not in providers_dict)
         or not os.path.exists(os.path.join(file_dir, jpeg_file_name))
     ):
@@ -2268,13 +2291,13 @@ def convert_texture(
             dxt5 = True
         if type == "dds" and "dar" not in sys.platform:
             file_to_convert = os.path.join(
-                FNAMES.resource_path("tmp"), os.path.splitext(png_file_name)[0] + ".tga"
+                FNAMES.resource_path("tmp"), tmp_prefix + os.path.splitext(png_file_name)[0] + ".tga"
             )
             erase_tmp_png = True
             tga_im = big_image if big_image.mode in ("RGB", "RGBA") else big_image.convert("RGBA" if dxt5 else "RGB")
             TMAT.save_tga(numpy.asarray(tga_im), file_to_convert)
         else:
-            file_to_convert = os.path.join(FNAMES.resource_path("tmp"), png_file_name)
+            file_to_convert = os.path.join(FNAMES.resource_path("tmp"), tmp_prefix + png_file_name)
             erase_tmp_png = True
             big_image.save(file_to_convert)
         # If one wanted to distribute jpegs instead of dds, uncomment the
@@ -2312,13 +2335,13 @@ def convert_texture(
             dxt5 = True
         if type == "dds" and "dar" not in sys.platform:
             file_to_convert = os.path.join(
-                FNAMES.resource_path("tmp"), os.path.splitext(png_file_name)[0] + ".tga"
+                FNAMES.resource_path("tmp"), tmp_prefix + os.path.splitext(png_file_name)[0] + ".tga"
             )
             erase_tmp_png = True
             tga_im = big_image if big_image.mode in ("RGB", "RGBA") else big_image.convert("RGBA" if dxt5 else "RGB")
             TMAT.save_tga(numpy.asarray(tga_im), file_to_convert)
         else:
-            file_to_convert = os.path.join(FNAMES.resource_path("tmp"), png_file_name)
+            file_to_convert = os.path.join(FNAMES.resource_path("tmp"), tmp_prefix + png_file_name)
             erase_tmp_png = True
             big_image.save(file_to_convert)
     # finally if nothing needs to be done prior to the conversion

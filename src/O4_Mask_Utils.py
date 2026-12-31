@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import queue
+import threading
 from functools import lru_cache
 from itertools import islice
 from math import atan, ceil, floor
@@ -20,6 +21,21 @@ from O4_Parallel_Utils import parallel_execute
 
 mask_altitude_above = 0.5
 masks_build_slots = 4
+
+_mask_sem_lock = threading.Lock()
+_mask_sem_cap = None
+_mask_sem = None
+
+
+def _mask_gate():
+    """Global semaphore capping concurrent mask builders across parallel tiles."""
+    global _mask_sem_cap, _mask_sem
+    cap = max(1, int(masks_build_slots))
+    with _mask_sem_lock:
+        if _mask_sem is None or _mask_sem_cap != cap:
+            _mask_sem = threading.BoundedSemaphore(cap)
+            _mask_sem_cap = cap
+        return _mask_sem
 
 ################################################################################
 def mask_name_for_texture(tile, til_x_left, til_y_top, zl, *args):
@@ -74,17 +90,12 @@ def needs_mask(tile, til_x_left, til_y_top, zl, *args):
 
 ################################################################################
 def build_masks(tile, for_imagery=False):
-    
-    if UI.is_working:
+    if not UI.enter_step():
         return 0
-    UI.is_working = 1
-    
     # Which grey level for inland water equivalent ?
     im = Image.open(os.path.join(FNAMES.Utils_dir, "water_transition.png"))
     sea_level = im.getpixel((0, 127 * (1 - min(1, 0.1 + tile.ratio_water))))
     del im
-    
-    UI.red_flag = False
     UI.logprint(
         "Step 2.5 for tile lat=", tile.lat, ", lon=", tile.lon, ": starting."
     )
@@ -214,13 +225,20 @@ def build_masks(tile, for_imagery=False):
                 UI.vprint(1, "   Created", FNAMES.legacy_mask(til_x, til_y))
         return 1
     #################################
-    
+    mask_sem = _mask_gate()
+
+    def build_mask_gated(til_x, til_y):
+        with mask_sem:
+            if UI.red_flag:
+                return 0
+            return build_mask(til_x, til_y)
+
     masks_queue = queue.Queue()
     for key in dico_sea:
         masks_queue.put(key)
     dico_progress = {"done": 0, "bar": 1}
 
-    parallel_execute(build_mask, masks_queue, masks_build_slots,
+    parallel_execute(build_mask_gated, masks_queue, masks_build_slots,
                      progress=dico_progress)
 
     UI.progress_bar(1, 100)

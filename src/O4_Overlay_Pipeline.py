@@ -305,37 +305,37 @@ def _red_flag_set():
 
 def _veg_tree_env():
     """The tree-rule settings as the O4_VEG_* switches the veg overlay reads."""
-    seg = float(veg_canopy_seg_min_h_m)
+    seg = float(_cfg("veg_canopy_seg_min_h_m"))
     return {
-        "O4_VEG_CANOPY": "1" if veg_canopy else "0",
-        "O4_VEG_CANOPY_MIN_CONF": repr(max(0.0, float(veg_canopy_min_conf))),
+        "O4_VEG_CANOPY": "1" if _cfg("veg_canopy") else "0",
+        "O4_VEG_CANOPY_MIN_CONF": repr(max(0.0, float(_cfg("veg_canopy_min_conf")))),
         "O4_VEG_CANOPY_SEG_MIN_H": "off" if seg <= 0 else repr(seg),
-        "O4_VEG_CANOPY_AIRFIELD_ONLY": "1" if veg_canopy_airfield_only else "0",
-        "O4_VEG_CANOPY_ADD_MIN_H": "off" if float(veg_canopy_add_min_h_m) <= 0 else repr(float(veg_canopy_add_min_h_m)),
-        "O4_VEG_FOREST_HOLES": "1" if veg_forest_holes else "0",
-        "O4_VEG_POINT_MAX_CELLS": repr(max(0.0, float(veg_point_tree_max_cells))),
-        "O4_VEG_HOLE_CERTAIN_CELLS": repr(max(0.0, float(veg_hole_certain_cells))),
-        "O4_VEG_HOLE_UNSURE_CELLS": repr(max(0.0, float(veg_hole_unsure_cells))),
-        "O4_VEG_TREE_SIZES": "1" if veg_tree_sizes else "0",
-        "O4_VEG_FOREST_HEIGHTS": "1" if veg_forest_heights else "0",
-        "O4_VEG_FOREST_STANDS": "1" if veg_forest_stands else "0",
-        "O4_VEG_FOREST_STAND_M": repr(max(5.0, float(veg_forest_stand_m))),
-        "O4_VEG_APPROACH_HEIGHTS": "1" if veg_approach_heights else "0",
-        "O4_VEG_TROPICS_EVERGREEN": "1" if veg_tropics_evergreen else "0",
-        "O4_VEG_SUMMER_LEAVES": "1" if veg_summer_leaves else "0",
-        "O4_VEG_FOREST_EDGES": "1" if veg_forest_edges else "0",
-        "O4_VEG_MERGE_RARE_COPIES": "1" if veg_merge_rare_copies else "0",
-        "O4_VEG_FOREST_EDGE_M": repr(max(1.0, float(veg_forest_edge_m))),
-        "O4_VEG_FOREST_EDGE_INSET_M": repr(max(0.0, float(veg_forest_edge_inset_m))),
-        "O4_VEG_UPSCALE_TREES": "1" if veg_upscale_gap_trees else "0",
-        "O4_VEG_OSM_RESCUE_RANGELAND": "1" if veg_osm_rescue_rangeland else "0",
-        "O4_VEG_TEXTURE_TREES": "1" if veg_texture_tree_check else "0",
-        "O4_VEG_TEXTURE_WOODY": "1" if veg_texture_woody else "0",
-        "O4_VEG_TEXTURE_WOODY_AIRPORTS": "1" if veg_texture_woody_airports else "0",
-        "O4_VEG_CROWN_PLANTS": "1" if veg_crown_plants else "0",
-        "O4_VEG_TEXTURE_DENSITY": "1" if veg_texture_density else "0",
-        "O4_VEG_DENSITY_HALF": "1" if veg_density_half_res else "0",
-        "O4_CANOPY_SDPA": "1" if veg_canopy_fast_attention else "0",
+        "O4_VEG_CANOPY_AIRFIELD_ONLY": "1" if _cfg("veg_canopy_airfield_only") else "0",
+        "O4_VEG_CANOPY_ADD_MIN_H": "off" if float(_cfg("veg_canopy_add_min_h_m")) <= 0 else repr(float(_cfg("veg_canopy_add_min_h_m"))),
+        "O4_VEG_FOREST_HOLES": "1" if _cfg("veg_forest_holes") else "0",
+        "O4_VEG_POINT_MAX_CELLS": repr(max(0.0, float(_cfg("veg_point_tree_max_cells")))),
+        "O4_VEG_HOLE_CERTAIN_CELLS": repr(max(0.0, float(_cfg("veg_hole_certain_cells")))),
+        "O4_VEG_HOLE_UNSURE_CELLS": repr(max(0.0, float(_cfg("veg_hole_unsure_cells")))),
+        "O4_VEG_TREE_SIZES": "1" if _cfg("veg_tree_sizes") else "0",
+        "O4_VEG_FOREST_HEIGHTS": "1" if _cfg("veg_forest_heights") else "0",
+        "O4_VEG_FOREST_STANDS": "1" if _cfg("veg_forest_stands") else "0",
+        "O4_VEG_FOREST_STAND_M": repr(max(5.0, float(_cfg("veg_forest_stand_m")))),
+        "O4_VEG_APPROACH_HEIGHTS": "1" if _cfg("veg_approach_heights") else "0",
+        "O4_VEG_TROPICS_EVERGREEN": "1" if _cfg("veg_tropics_evergreen") else "0",
+        "O4_VEG_SUMMER_LEAVES": "1" if _cfg("veg_summer_leaves") else "0",
+        "O4_VEG_FOREST_EDGES": "1" if _cfg("veg_forest_edges") else "0",
+        "O4_VEG_MERGE_RARE_COPIES": "1" if _cfg("veg_merge_rare_copies") else "0",
+        "O4_VEG_FOREST_EDGE_M": repr(max(1.0, float(_cfg("veg_forest_edge_m")))),
+        "O4_VEG_FOREST_EDGE_INSET_M": repr(max(0.0, float(_cfg("veg_forest_edge_inset_m")))),
+        "O4_VEG_UPSCALE_TREES": "1" if _cfg("veg_upscale_gap_trees") else "0",
+        "O4_VEG_OSM_RESCUE_RANGELAND": "1" if _cfg("veg_osm_rescue_rangeland") else "0",
+        "O4_VEG_TEXTURE_TREES": "1" if _cfg("veg_texture_tree_check") else "0",
+        "O4_VEG_TEXTURE_WOODY": "1" if _cfg("veg_texture_woody") else "0",
+        "O4_VEG_TEXTURE_WOODY_AIRPORTS": "1" if _cfg("veg_texture_woody_airports") else "0",
+        "O4_VEG_CROWN_PLANTS": "1" if _cfg("veg_crown_plants") else "0",
+        "O4_VEG_TEXTURE_DENSITY": "1" if _cfg("veg_texture_density") else "0",
+        "O4_VEG_DENSITY_HALF": "1" if _cfg("veg_density_half_res") else "0",
+        "O4_CANOPY_SDPA": "1" if _cfg("veg_canopy_fast_attention") else "0",
     }
 
 
@@ -437,18 +437,84 @@ segformer_batch_size        = 0      # 0 = recommended default in O4_Landcover_I
 
 
 
-def apply_tile_settings(tile, names):
-    """Copy the named overlay settings from ``tile`` onto this module.
+_settings_tls = threading.local()
 
-    The overlay steps read their settings from module globals (they are baked
-    into the subprocess code); call this right before process_*_tile with the
-    matching O4_Cfg_Vars.list_*_pipeline_vars list.
+
+def _cfg(name):
+    """Read an overlay pipeline setting, preferring this thread's tile snapshot."""
+    overrides = getattr(_settings_tls, "values", None)
+    if overrides is not None and name in overrides:
+        return overrides[name]
+    return getattr(sys.modules[__name__], name)
+
+
+def _snapshot_settings():
+    overrides = getattr(_settings_tls, "values", None)
+    return dict(overrides) if overrides is not None else None
+
+
+@contextlib.contextmanager
+def _with_settings_snapshot(snapshot):
+    if snapshot is None:
+        yield
+        return
+    prev = getattr(_settings_tls, "values", None)
+    _settings_tls.values = dict(snapshot)
+    try:
+        yield
+    finally:
+        _settings_tls.values = prev
+
+
+@contextlib.contextmanager
+def scoped_settings():
+    """Isolate subsequent apply_tile_settings() calls to the calling thread."""
+    prev = getattr(_settings_tls, "values", None)
+    _settings_tls.values = dict(prev) if prev is not None else {}
+    try:
+        yield
+    finally:
+        _settings_tls.values = prev
+
+
+@contextlib.contextmanager
+def tile_settings(tile, names):
+    """Bind ``names`` from ``tile`` to the calling thread without mutating other threads.
+
+    Safe for overlapping tile overlay/grass workers in parallel batch builds;
+    callers outside this context continue to read the module globals.
     """
     module = sys.modules[__name__]
+    prev = getattr(_settings_tls, "values", None)
+    merged = dict(prev) if prev is not None else {}
     for name in names:
         if not hasattr(module, name):
             raise AttributeError(f"O4_Overlay_Pipeline has no setting {name!r}")
-        setattr(module, name, getattr(tile, name))
+        merged[name] = getattr(tile, name)
+    _settings_tls.values = merged
+    try:
+        yield
+    finally:
+        _settings_tls.values = prev
+
+
+def apply_tile_settings(tile, names):
+    """Copy the named overlay settings from ``tile`` onto this module (and thread).
+
+    The overlay steps read their settings via _cfg(); call this right before
+    process_*_tile with the matching O4_Cfg_Vars.list_*_pipeline_vars list, or
+    use tile_settings() when multiple threads launch overlays concurrently.
+    """
+    module = sys.modules[__name__]
+    overrides = getattr(_settings_tls, "values", None)
+    for name in names:
+        if not hasattr(module, name):
+            raise AttributeError(f"O4_Overlay_Pipeline has no setting {name!r}")
+        value = getattr(tile, name)
+        if overrides is not None:
+            overrides[name] = value
+        else:
+            setattr(module, name, value)
 
 # ── Remote GPU offload (session-only, NOT a config setting) ──────────────────
 # Set by the GUI "Remote GPU" checkbox (or O4_REMOTE_GPU=1 for headless runs)
@@ -942,7 +1008,7 @@ def restore_veg_tile_replacement(lat, lon, keep_exclusion=False):
 
 def _veg_cache_cleanup(cache_dir):
     """The vegetation overlay's end-of-run cleanup of the tile cache folder."""
-    if veg_disable_cache:
+    if _cfg("veg_disable_cache"):
         _purge_overlay_cache(
             cache_dir,
             ['*_veg.npy', '*_vegtree.npy', '*_vegprob.npy', '*_vegcanopy.npy', '*_vegaux.pkl', '*_vegpoly.pkl'],
@@ -954,7 +1020,7 @@ def _veg_cache_cleanup(cache_dir):
 
 def _bld_cache_cleanup(cache_dir):
     """The building overlay's end-of-run cleanup of the tile cache folder."""
-    if bld_disable_cache:
+    if _cfg("bld_disable_cache"):
         # Leave the class maps for the vegetation pass, whose own purge
         # removes them (O4_VEG_REUSE_BLD_SEG=0: don't).
         _keep_seg = os.environ.get("O4_VEG_REUSE_BLD_SEG", "").strip().lower() not in ("0", "false", "no", "off")
@@ -992,8 +1058,8 @@ def process_veg_tile(lat, lon, build_dir, wait_for_bld_flag=None, cleanup_cache=
 
     os.makedirs(cache_dir, exist_ok=True)
 
-    density_override = None if veg_density < 0 else veg_density
-    res_m            = None if veg_res_m <= 0 else veg_res_m
+    density_override = None if _cfg("veg_density") < 0 else _cfg("veg_density")
+    res_m            = None if _cfg("veg_res_m") <= 0 else _cfg("veg_res_m")
     dsftool          = _dsftool_path()
     out_dsf          = _dsf_output_path(lat, lon, 'yOrtho4XP_Veg_Overlays')
     custom_scenery_dir = _scenery_paths()
@@ -1008,8 +1074,9 @@ def process_veg_tile(lat, lon, build_dir, wait_for_bld_flag=None, cleanup_cache=
     except OSError:
         pass
 
-    exclude_lower_forests = bool(veg_exclude_lower_forests)
-    remove_embedded_trees = bool(veg_remove_embedded_trees)
+    exclude_lower_forests = bool(_cfg("veg_exclude_lower_forests"))
+    veg_exclude_lower_forests = exclude_lower_forests
+    remove_embedded_trees = bool(_cfg("veg_remove_embedded_trees"))
     if remove_embedded_trees and not exclude_lower_forests:
         print(
             "[Veg] embedded-tree removal needs forest replacement; "
@@ -1017,14 +1084,14 @@ def process_veg_tile(lat, lon, build_dir, wait_for_bld_flag=None, cleanup_cache=
             flush=True,
         )
         remove_embedded_trees = False
-    if veg_verbose_log:
+    if _cfg("veg_verbose_log"):
         print(
             "[Veg] Effective settings: "
             f"exclude_lower_forests={exclude_lower_forests!r} "
             f"remove_embedded_trees={remove_embedded_trees!r} "
-            f"avoid_simheaven_forests={veg_avoid_simheaven_forests!r}"
+            f"avoid_simheaven_forests={_cfg('veg_avoid_simheaven_forests')!r}"
             + (" (forced off for this run by tile replacement)"
-               if exclude_lower_forests and veg_avoid_simheaven_forests else ""),
+               if exclude_lower_forests and _cfg("veg_avoid_simheaven_forests") else ""),
             flush=True,
         )
 
@@ -1035,9 +1102,9 @@ def process_veg_tile(lat, lon, build_dir, wait_for_bld_flag=None, cleanup_cache=
         ) +
         f"import os\nos.environ.update({_veg_tree_env()!r})\n"
         f"import O4_Landcover_Inference as SEG\n"
-        f"SEG.segformer_patch_size = {segformer_patch_size!r}\n"
-        f"SEG.segformer_overlap    = {segformer_overlap!r}\n"
-        f"SEG.segformer_batch_size = {segformer_batch_size!r}\n"
+        f"SEG.segformer_patch_size = {_cfg('segformer_patch_size')!r}\n"
+        f"SEG.segformer_overlap    = {_cfg('segformer_overlap')!r}\n"
+        f"SEG.segformer_batch_size = {_cfg('segformer_batch_size')!r}\n"
         f"SEG._dsftool     = {dsftool!r}\n"
         + _remote_activation_code(remote_host) +
         f"import O4_Vegetation_Overlay as veg_overlay\n"
@@ -1047,28 +1114,28 @@ def process_veg_tile(lat, lon, build_dir, wait_for_bld_flag=None, cleanup_cache=
         f"    lon              = {lon!r},\n"
         f"    out_dsf          = {out_dsf!r},\n"
         f"    cache_dir        = {cache_dir!r},\n"
-        f"    close_m          = {veg_close_m!r},\n"
-        f"    open_m           = {veg_open_m!r},\n"
-        f"    min_area_m2      = {veg_min_area_m2!r},\n"
-        f"    simplify_m       = {veg_simplify_m!r},\n"
+        f"    close_m          = {_cfg('veg_close_m')!r},\n"
+        f"    open_m           = {_cfg('veg_open_m')!r},\n"
+        f"    min_area_m2      = {_cfg('veg_min_area_m2')!r},\n"
+        f"    simplify_m       = {_cfg('veg_simplify_m')!r},\n"
         f"    make_viz         = False,\n"
         f"    density_override = {density_override!r},\n"
         f"    res_m            = {res_m!r},\n"
-        f"    disable_cache    = {veg_disable_cache!r},\n"
-        f"    verbose_log      = {veg_verbose_log!r},\n"
-        f"    excl_buffer_m    = {veg_excl_buffer_m!r},\n"
-        f"    use_simheaven    = {veg_use_simheaven!r},\n"
-        f"    avoid_simheaven_buildings = {veg_avoid_simheaven_buildings!r},\n"
-        f"    simheaven_building_buffer_m = {veg_simheaven_building_buffer_m!r},\n"
-        f"    avoid_simheaven_forests = {veg_avoid_simheaven_forests!r},\n"
-        f"    simheaven_forest_buffer_m = {veg_simheaven_forest_buffer_m!r},\n"
-        f"    use_simheaven_asset_proximity = {veg_use_simheaven_asset_proximity!r},\n"
-        f"    use_leaf_type_maps = {veg_use_leaf_type_maps!r},\n"
+        f"    disable_cache    = {_cfg('veg_disable_cache')!r},\n"
+        f"    verbose_log      = {_cfg('veg_verbose_log')!r},\n"
+        f"    excl_buffer_m    = {_cfg('veg_excl_buffer_m')!r},\n"
+        f"    use_simheaven    = {_cfg('veg_use_simheaven')!r},\n"
+        f"    avoid_simheaven_buildings = {_cfg('veg_avoid_simheaven_buildings')!r},\n"
+        f"    simheaven_building_buffer_m = {_cfg('veg_simheaven_building_buffer_m')!r},\n"
+        f"    avoid_simheaven_forests = {_cfg('veg_avoid_simheaven_forests')!r},\n"
+        f"    simheaven_forest_buffer_m = {_cfg('veg_simheaven_forest_buffer_m')!r},\n"
+        f"    use_simheaven_asset_proximity = {_cfg('veg_use_simheaven_asset_proximity')!r},\n"
+        f"    use_leaf_type_maps = {_cfg('veg_use_leaf_type_maps')!r},\n"
         f"    leaf_type_cache_dir = {_overlay_leaf_type_cache_dir()!r},\n"
-        f"    use_xp_forests = {veg_use_xp_forests!r},\n"
+        f"    use_xp_forests = {_cfg('veg_use_xp_forests')!r},\n"
         f"    exclude_lower_forests = {veg_exclude_lower_forests!r},\n"
         f"    status_path      = {status_path!r},\n"
-        f"    bld_excl_m       = {0.0 if veg_disable_cache else 10.0!r},\n"
+        f"    bld_excl_m       = {0.0 if _cfg('veg_disable_cache') else 10.0!r},\n"
         f"    dsftool_path     = {dsftool!r},\n"
         f"    custom_scenery_dir = {custom_scenery_dir!r},\n"
         f")\n"
@@ -1097,7 +1164,7 @@ def _grass_cache_cleanup(cache_dir):
     Its own files always go; the shared sidecar caches (parsed OSM, DSF text)
     follow the vegetation overlay's cache setting, whose class maps it reuses.
     """
-    if veg_disable_cache:
+    if _cfg("veg_disable_cache"):
         _purge_overlay_cache(cache_dir, (), 'grass')
     else:
         _cleanup_overlay_cache(cache_dir, ('*_grasscls.npy', '*_grass1.npz'), (), 'grass',
@@ -1129,14 +1196,14 @@ def process_grass_tile(lat, lon, build_dir, reuse_cache=None):
     custom_scenery_dir = _scenery_paths()
     remote_host = _resolve_remote_host()
     effective_reuse = (
-        (not veg_disable_cache or _tile_cleanup_deferred(lat, lon))
+        (not _cfg("veg_disable_cache") or _tile_cleanup_deferred(lat, lon))
         if reuse_cache is None else bool(reuse_cache)
     )
     code = (
         f"import O4_Landcover_Inference as SEG\n"
-        f"SEG.segformer_patch_size = {segformer_patch_size!r}\n"
-        f"SEG.segformer_overlap    = {segformer_overlap!r}\n"
-        f"SEG.segformer_batch_size = {segformer_batch_size!r}\n"
+        f"SEG.segformer_patch_size = {_cfg('segformer_patch_size')!r}\n"
+        f"SEG.segformer_overlap    = {_cfg('segformer_overlap')!r}\n"
+        f"SEG.segformer_batch_size = {_cfg('segformer_batch_size')!r}\n"
         f"SEG._dsftool     = {dsftool!r}\n"
         + _remote_activation_code(remote_host) +
         f"import O4_Grass_Overlay as GRASS\n"
@@ -1149,13 +1216,13 @@ def process_grass_tile(lat, lon, build_dir, reuse_cache=None):
         f"    custom_scenery_dir = {custom_scenery_dir!r},\n"
         f"    dsftool_path       = {dsftool!r},\n"
         f"    settings           = GRASS.GrassSettings("
-        f"airport_buffer_m={float(grass_airport_buffer_m)!r}, "
-        f"full_tile={bool(grass_full_tile)!r}, "
-        f"colour_detail_m={float(grass_colour_detail_m)!r}, "
-        f"addon_orthos={bool(grass_addon_orthos)!r}, "
-        f"varied_tufts={bool(grass_varied_tufts)!r}, "
-        f"two_sided_blades={bool(grass_two_sided_blades)!r}, "
-        f"wild_plants={bool(grass_wild_plants)!r}),\n"
+        f"airport_buffer_m={float(_cfg('grass_airport_buffer_m'))!r}, "
+        f"full_tile={bool(_cfg('grass_full_tile'))!r}, "
+        f"colour_detail_m={float(_cfg('grass_colour_detail_m'))!r}, "
+        f"addon_orthos={bool(_cfg('grass_addon_orthos'))!r}, "
+        f"varied_tufts={bool(_cfg('grass_varied_tufts'))!r}, "
+        f"two_sided_blades={bool(_cfg('grass_two_sided_blades'))!r}, "
+        f"wild_plants={bool(_cfg('grass_wild_plants'))!r}),\n"
         f"    reuse_cache        = {effective_reuse!r},\n"
         f")\n"
     )
@@ -1192,51 +1259,51 @@ def process_bld_tile(lat, lon, build_dir, cleanup_cache=True):
 
     os.makedirs(cache_dir, exist_ok=True)
     native_zl16_m_per_px = 2.0
-    close_k = max(1, int(round(bld_close_m / native_zl16_m_per_px)))
-    open_k = max(1, int(round(bld_open_m / native_zl16_m_per_px)))
+    close_k = max(1, int(round(_cfg("bld_close_m") / native_zl16_m_per_px)))
+    open_k = max(1, int(round(_cfg("bld_open_m") / native_zl16_m_per_px)))
     dsftool     = _dsftool_path()
     out_dsf     = _dsf_output_path(lat, lon, 'yOrtho4XP_Bld_Overlays')
     custom_scenery_dir = _scenery_paths()
     remote_host = _resolve_remote_host()
-    if bld_verbose_log:
+    if _cfg("bld_verbose_log"):
         print(
             "[Bld] Effective settings: "
-            f"yolo_enabled={bld_yolo_enabled!r} "
-            f"checkpoint={bld_yolo_checkpoint!r} "
-            f"height_checkpoint={bld_height_checkpoint!r} "
-            f"stock_yolo_checkpoint={bld_stock_yolo_checkpoint!r} "
-            f"vehicle_checkpoint={bld_vehicle_checkpoint!r} "
-            f"conf={bld_yolo_conf!r} iou={bld_yolo_iou!r} "
-            f"stride={bld_yolo_stride!r} max_det={bld_yolo_max_det!r} "
-            f"min_coverage={bld_yolo_min_coverage!r} "
-            f"asset_mode={bld_asset_mode!r} "
-            f"procgen_library={bld_procgen_library!r} "
-            f"roof_color_matching={bld_roof_color_matching!r} "
-            f"approach_heights={bld_approach_heights!r} "
-            f"block_greenhouses={bld_block_greenhouses!r} "
-            f"disable_cache={bld_disable_cache!r} "
-            f"verbose_log={bld_verbose_log!r} "
+            f"yolo_enabled={_cfg('bld_yolo_enabled')!r} "
+            f"checkpoint={_cfg('bld_yolo_checkpoint')!r} "
+            f"height_checkpoint={_cfg('bld_height_checkpoint')!r} "
+            f"stock_yolo_checkpoint={_cfg('bld_stock_yolo_checkpoint')!r} "
+            f"vehicle_checkpoint={_cfg('bld_vehicle_checkpoint')!r} "
+            f"conf={_cfg('bld_yolo_conf')!r} iou={_cfg('bld_yolo_iou')!r} "
+            f"stride={_cfg('bld_yolo_stride')!r} max_det={_cfg('bld_yolo_max_det')!r} "
+            f"min_coverage={_cfg('bld_yolo_min_coverage')!r} "
+            f"asset_mode={_cfg('bld_asset_mode')!r} "
+            f"procgen_library={_cfg('bld_procgen_library')!r} "
+            f"roof_color_matching={_cfg('bld_roof_color_matching')!r} "
+            f"approach_heights={_cfg('bld_approach_heights')!r} "
+            f"block_greenhouses={_cfg('bld_block_greenhouses')!r} "
+            f"disable_cache={_cfg('bld_disable_cache')!r} "
+            f"verbose_log={_cfg('bld_verbose_log')!r} "
             f"out_dsf={out_dsf!r}",
             flush=True,
         )
 
     code = (
         f"import os\n"
-        f"os.environ['O4_BLD_ASSET_MODE'] = {bld_asset_mode!r}\n"
-        f"os.environ['O4_BLD_PROCGEN_LIBRARY'] = {'1' if bld_procgen_library else '0'!r}\n"
-        f"os.environ['O4_BLD_APPROACH_HEIGHTS'] = {'1' if bld_approach_heights else '0'!r}\n"
+        f"os.environ['O4_BLD_ASSET_MODE'] = {_cfg('bld_asset_mode')!r}\n"
+        f"os.environ['O4_BLD_PROCGEN_LIBRARY'] = {'1' if _cfg('bld_procgen_library') else '0'!r}\n"
+        f"os.environ['O4_BLD_APPROACH_HEIGHTS'] = {'1' if _cfg('bld_approach_heights') else '0'!r}\n"
         # an O4_BLD_AGRI already in the environment (experiments) wins, except
         # over bld_procgen_library off, which the overlay always treats as block
-        f"os.environ.setdefault('O4_BLD_AGRI', {'block' if bld_block_greenhouses else 'greenhouse'!r})\n"
+        f"os.environ.setdefault('O4_BLD_AGRI', {'block' if _cfg('bld_block_greenhouses') else 'greenhouse'!r})\n"
         f"import O4_Landcover_Inference as SEG\n"
-        f"SEG.segformer_patch_size = {segformer_patch_size!r}\n"
-        f"SEG.segformer_overlap    = {segformer_overlap!r}\n"
-        f"SEG.segformer_batch_size = {segformer_batch_size!r}\n"
+        f"SEG.segformer_patch_size = {_cfg('segformer_patch_size')!r}\n"
+        f"SEG.segformer_overlap    = {_cfg('segformer_overlap')!r}\n"
+        f"SEG.segformer_batch_size = {_cfg('segformer_batch_size')!r}\n"
         f"SEG._dsftool     = {dsftool!r}\n"
         + _remote_activation_code(remote_host) +
         f"import O4_Building_Overlay as bld_overlay\n"
         f"_bld_path = os.path.abspath(getattr(bld_overlay, '__file__', ''))\n"
-        f"if {bld_verbose_log!r}:\n"
+        f"if {_cfg('bld_verbose_log')!r}:\n"
         f"    print(f'[Bld] bld_overlay.__file__={{_bld_path}}', flush=True)\n"
         f"_bld_norm = os.path.normcase(os.path.normpath(_bld_path))\n"
         f"_stale_markers = (\n"
@@ -1250,30 +1317,30 @@ def process_bld_tile(lat, lon, build_dir, cleanup_cache=True):
         f"    lat                      = {lat!r},\n"
         f"    lon                      = {lon!r},\n"
         f"    out_dsf                  = {out_dsf!r},\n"
-        f"    spacing_m    = {bld_spacing_m!r},\n"
+        f"    spacing_m    = {_cfg('bld_spacing_m')!r},\n"
         f"    close_k      = {close_k!r},\n"
         f"    open_k       = {open_k!r},\n"
-        f"    min_footprint_m2 = {bld_min_footprint_m2!r},\n"
+        f"    min_footprint_m2 = {_cfg('bld_min_footprint_m2')!r},\n"
         f"    make_viz                 = False,\n"
-        f"    disable_cache            = {bld_disable_cache!r},\n"
-        f"    verbose_log              = {bld_verbose_log!r},\n"
-        f"    avoid_custom_scenery     = {bld_avoid_custom_scenery!r},\n"
-        f"    roof_color_matching      = {bld_roof_color_matching!r},\n"
+        f"    disable_cache            = {_cfg('bld_disable_cache')!r},\n"
+        f"    verbose_log              = {_cfg('bld_verbose_log')!r},\n"
+        f"    avoid_custom_scenery     = {_cfg('bld_avoid_custom_scenery')!r},\n"
+        f"    roof_color_matching      = {_cfg('bld_roof_color_matching')!r},\n"
         f"    cache_dir                = {cache_dir!r},\n"
         f"    library_cache_dir        = {_overlay_library_cache_dir()!r},\n"
-        f"    grid_n                   = {bld_grid_n!r},\n"
+        f"    grid_n                   = {_cfg('bld_grid_n')!r},\n"
         f"    custom_scenery_dir       = {custom_scenery_dir!r},\n"
         f"    dsftool_path             = {dsftool!r},\n"
-        f"    yolo_enabled             = {bld_yolo_enabled!r},\n"
-        f"    yolo_checkpoint          = {bld_yolo_checkpoint!r},\n"
-        f"    yolo_conf                = {bld_yolo_conf!r},\n"
-        f"    yolo_iou                 = {bld_yolo_iou!r},\n"
-        f"    yolo_stride              = {bld_yolo_stride!r},\n"
-        f"    yolo_max_det             = {bld_yolo_max_det!r},\n"
-        f"    yolo_min_coverage        = {bld_yolo_min_coverage!r},\n"
-        f"    height_checkpoint        = {bld_height_checkpoint!r},\n"
-        f"    stock_yolo_checkpoint    = {bld_stock_yolo_checkpoint!r},\n"
-        f"    vehicle_checkpoint       = {bld_vehicle_checkpoint!r},\n"
+        f"    yolo_enabled             = {_cfg('bld_yolo_enabled')!r},\n"
+        f"    yolo_checkpoint          = {_cfg('bld_yolo_checkpoint')!r},\n"
+        f"    yolo_conf                = {_cfg('bld_yolo_conf')!r},\n"
+        f"    yolo_iou                 = {_cfg('bld_yolo_iou')!r},\n"
+        f"    yolo_stride              = {_cfg('bld_yolo_stride')!r},\n"
+        f"    yolo_max_det             = {_cfg('bld_yolo_max_det')!r},\n"
+        f"    yolo_min_coverage        = {_cfg('bld_yolo_min_coverage')!r},\n"
+        f"    height_checkpoint        = {_cfg('bld_height_checkpoint')!r},\n"
+        f"    stock_yolo_checkpoint    = {_cfg('bld_stock_yolo_checkpoint')!r},\n"
+        f"    vehicle_checkpoint       = {_cfg('bld_vehicle_checkpoint')!r},\n"
         f")\n"
     )
     ret = None
@@ -1305,7 +1372,7 @@ def overlays_run_together():
     """
     return (
         _env_on("O4_OVERLAYS_TOGETHER") and _env_on("O4_VEG_REUSE_BLD_SEG")
-        and bld_disable_cache and veg_disable_cache
+        and _cfg("bld_disable_cache") and _cfg("veg_disable_cache")
     )
 
 
@@ -1322,7 +1389,7 @@ def _clear_relief_sidecars(cache_dir):
 
 def _relief_wanted():
     """Whether the overlays feed relief from real heights into the material maps."""
-    return bool(terrain_materials and terrain_materials_heights)
+    return bool(_cfg("terrain_materials") and _cfg("terrain_materials_heights"))
 
 
 def _dds_converter():
@@ -1349,9 +1416,9 @@ def process_relief_tile(lat, lon, build_dir, cache_dir):
         "import O4_Height_Relief as HR\n"
         "HR.run(\n"
         f"    {build_dir!r}, {cache_dir!r}, {int(lat)!r}, {int(lon)!r},\n"
-        f"    relief={max(0.0, float(terrain_materials_relief))!r},\n"
+        f"    relief={max(0.0, float(_cfg('terrain_materials_relief')))!r},\n"
         f"    converter={converter!r},\n"
-        f"    height_checkpoint={bld_height_checkpoint!r},\n"
+        f"    height_checkpoint={_cfg('bld_height_checkpoint')!r},\n"
         f"    workers={workers!r},\n"
         "    log=lambda m: print(m, flush=True),\n"
         ")\n"
@@ -1373,25 +1440,41 @@ def _relief_step(lat, lon, build_dir, cache_dir, errors):
         print(f"[Relief] {exc}; material maps left as they are.", flush=True)
 
 
-_deferred_cleanup_local = threading.local()
+_deferred_cleanup_lock = threading.Lock()
+_deferred_cleanup_tiles = set()
 
 
 def _tile_cleanup_deferred(lat, lon):
-    active = getattr(_deferred_cleanup_local, "tile", None)
-    return active == (int(lat), int(lon))
+    with _deferred_cleanup_lock:
+        return (int(lat), int(lon)) in _deferred_cleanup_tiles
+
+
+def begin_deferred_tile_cleanup(lat, lon):
+    """Hold a tile's overlay cache across bld/veg -> grass (cross-thread safe)."""
+    with _deferred_cleanup_lock:
+        _deferred_cleanup_tiles.add((int(lat), int(lon)))
+
+
+def end_deferred_tile_cleanup(lat, lon, *, do_bld=True, do_veg=True):
+    """Release deferred cleanup for one tile and clean its overlay cache."""
+    with _deferred_cleanup_lock:
+        _deferred_cleanup_tiles.discard((int(lat), int(lon)))
+    if do_bld or do_veg:
+        cleanup_tile_overlay_cache(lat, lon, do_bld=do_bld, do_veg=do_veg)
 
 
 @contextlib.contextmanager
 def defer_tile_cache_cleanup(lat, lon, *, do_bld=True, do_veg=True):
     """Keep shared sidecars and SegFormer class maps across bld/veg -> grass for one tile."""
-    prev = getattr(_deferred_cleanup_local, "tile", None)
-    _deferred_cleanup_local.tile = (int(lat), int(lon))
+    key = (int(lat), int(lon))
+    with _deferred_cleanup_lock:
+        already = key in _deferred_cleanup_tiles
+        _deferred_cleanup_tiles.add(key)
     try:
         yield
     finally:
-        _deferred_cleanup_local.tile = prev
-        if do_bld or do_veg:
-            cleanup_tile_overlay_cache(lat, lon, do_bld=do_bld, do_veg=do_veg)
+        if not already:
+            end_deferred_tile_cleanup(lat, lon, do_bld=do_bld, do_veg=do_veg)
 
 
 def cleanup_tile_overlay_cache(lat, lon, *, do_bld=True, do_veg=True):
@@ -1401,7 +1484,7 @@ def cleanup_tile_overlay_cache(lat, lon, *, do_bld=True, do_veg=True):
         _veg_cache_cleanup(cache_dir)
     if do_bld:
         _bld_cache_cleanup(cache_dir)
-    if do_bld and do_veg and bld_disable_cache and veg_disable_cache:
+    if do_bld and do_veg and _cfg("bld_disable_cache") and _cfg("veg_disable_cache"):
         import glob
         for pattern in ('*_veg.npy', '*_vegtree.npy', '*_vegprob.npy', '*_bldseg.skip'):
             for path in glob.glob(os.path.join(cache_dir, pattern)):
@@ -1478,10 +1561,13 @@ def process_overlays_tile(lat, lon, build_dir, do_bld=True, do_veg=True,
     # the other may still be running: the first to finish would delete the
     # other's files (the grass class maps, and with them all of a tile's grass).
     # Both cleanups run here once both are done (or after grass when deferred).
+    parent_settings = _snapshot_settings()
+
     def _bld():
         try:
-            with PROG.step(lat, lon, "bld_overlay"):
-                process_bld_tile(lat, lon, build_dir, cleanup_cache=False)
+            with _with_settings_snapshot(parent_settings):
+                with PROG.step(lat, lon, "bld_overlay"):
+                    process_bld_tile(lat, lon, build_dir, cleanup_cache=False)
             errors["bld"] = None
         except Exception as exc:
             errors["bld"] = exc

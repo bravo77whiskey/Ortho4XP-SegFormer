@@ -1,3 +1,4 @@
+import contextlib
 import subprocess
 import sys
 import threading
@@ -17,6 +18,63 @@ is_working = False
 cleaning_level = 1
 gui = None
 log = True
+
+_work_lock = threading.RLock()
+_batch_depth = 0
+
+
+def in_batch():
+    """True while a batch build owns the session (allows concurrent tile workers)."""
+    with _work_lock:
+        return _batch_depth > 0
+
+
+@contextlib.contextmanager
+def batch_session():
+    """Hold UI.is_working across a whole batch so worker threads can overlap.
+
+    Returns True into the ``with`` block when acquired, False if another build
+    is already active. While inside a batch session, enter_step() permits
+    concurrent tile steps without clearing red_flag, and step completion
+    helpers leave is_working set until the whole batch exits.
+    """
+    global is_working, _batch_depth, red_flag, user_stopped
+    with _work_lock:
+        if is_working:
+            acquired = False
+        else:
+            is_working = True
+            _batch_depth += 1
+            red_flag = False
+            user_stopped = False
+            acquired = True
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            with _work_lock:
+                _batch_depth = max(0, _batch_depth - 1)
+                if _batch_depth == 0:
+                    is_working = False
+
+
+def enter_step(*, reset_red_flag=True):
+    """Acquire permission to run a build step.
+
+    Outside a batch: behaves like the legacy ``if UI.is_working: return 0``
+    singleton guard. Inside a batch: permits parallel workers for distinct
+    tiles without ever clearing ``red_flag``.
+    """
+    global is_working, red_flag
+    with _work_lock:
+        if _batch_depth > 0:
+            return not bool(red_flag)
+        if is_working:
+            return False
+        is_working = 1
+        if reset_red_flag:
+            red_flag = False
+        return True
 
 ################################################################################
 # Registry of external worker subprocesses.
@@ -269,7 +327,9 @@ def exit_message_and_bottom_line(*args):
         "_____________________________________________________________"
         + "____________________________________"
     )
-    is_working = False
+    with _work_lock:
+        if _batch_depth == 0:
+            is_working = False
 
 
 ################################################################################
@@ -280,7 +340,9 @@ def timings_and_bottom_line(tinit):
         "_____________________________________________________________"
         + "____________________________________"
     )
-    is_working = False
+    with _work_lock:
+        if _batch_depth == 0:
+            is_working = False
 
 
 ################################################################################
